@@ -2825,14 +2825,14 @@ func TestChooseDNSPolicy(t *testing.T) {
 	}
 }
 
-// dnsHandlerFunc adapts a function to service.DNSPacketHandler.
-type dnsHandlerFunc func(packet []byte)
+// netstackHandlerFunc adapts a function to service.NetstackPacketHandler.
+type netstackHandlerFunc func(packet []byte)
 
-func (f dnsHandlerFunc) HandlePacket(packet []byte) { f(packet) }
+func (f netstackHandlerFunc) HandlePacket(packet []byte) { f(packet) }
 
-// TestDNSHandlerTunnelFilter checks the Tunnel-side interceptor filter alone:
-// only packets addressed to the DNS IP reach the installed handler.
-func TestDNSHandlerTunnelFilter(t *testing.T) {
+// TestNetstackHandlerTunnelFilter checks that only packets from our AWL IP
+// to the netstack address reach the installed handler.
+func TestNetstackHandlerTunnelFilter(t *testing.T) {
 	ts := NewTestSuite(t)
 	peer1 := ts.NewTestPeer(true)
 
@@ -2841,34 +2841,27 @@ func TestDNSHandlerTunnelFilter(t *testing.T) {
 
 	intercepted := make(chan []byte, 16)
 	dnsAddr, _ := netip.AddrFromSlice(dnsIP)
-	peer1.app.Tunnel.SetDNSHandler(dnsAddr, dnsHandlerFunc(func(packet []byte) {
+	peer1.app.Tunnel.SetNetstackHandler(dnsAddr, netstackHandlerFunc(func(packet []byte) {
 		intercepted <- append([]byte{}, packet...)
 	}))
 
-	dnsPacket := testPacketWithDest(0, dnsIP.String())
-	// Must not reach the handler: unknown peer IP and broadcast.
-	otherPacket := testPacketWithDest(0, "10.66.0.50")
-	broadcastPacket := testPacketWithDest(0, "10.95.255.255")
-	peer1.tun.Outbound <- [][]byte{dnsPacket, otherPacket, broadcastPacket}
+	netstackPacket := testPacketWithSrcDest(0, ownIP(peer1), dnsIP.String())
+	foreignPacket := testPacketWithSrcDest(0, "192.168.0.1", dnsIP.String())
+	otherPacket := testPacketWithSrcDest(0, ownIP(peer1), "10.66.0.50")
+	broadcastPacket := testPacketWithSrcDest(0, ownIP(peer1), "10.95.255.255")
+	peer1.tun.Outbound <- [][]byte{foreignPacket, otherPacket, broadcastPacket, netstackPacket}
 
 	select {
 	case got := <-intercepted:
-		ts.Equal(dnsPacket, got)
+		ts.Equal(netstackPacket, got)
 	case <-time.After(5 * time.Second):
-		ts.FailNow("dns packet was not intercepted")
-	}
-
-	select {
-	case got := <-intercepted:
-		_, dst := parsePacketIPs(got)
-		ts.FailNowf("unexpected packet reached dns handler", "dst %s", dst)
-	case <-time.After(200 * time.Millisecond):
+		ts.FailNow("packet to the netstack was not intercepted")
 	}
 }
 
 // TestDNSAndroidInterceptor runs the Android DNS path end-to-end over the
 // TestTUN: a raw UDP DNS query for a peer name goes into the TUN read path,
-// through the interceptor into the netstack bridge and the awldns resolver,
+// through the local netstack into the awldns resolver,
 // and the response packet comes back out of the TUN write path.
 func TestDNSAndroidInterceptor(t *testing.T) {
 	ts := NewTestSuite(t)
@@ -2879,7 +2872,7 @@ func TestDNSAndroidInterceptor(t *testing.T) {
 
 	// In production Application.Init wires this behind runtime.GOOS ==
 	// "android"; the test drives the same code path directly.
-	peer1.app.Dns.initDNSAndroid(peer1.app.vpnDevice, peer1.app.Tunnel)
+	peer1.app.setupDNSAndroid()
 
 	dnsIP := peer1.app.Conf.NetstackDNSIP()
 	ts.NotNil(dnsIP)

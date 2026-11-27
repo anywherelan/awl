@@ -42,7 +42,8 @@ type Resolver struct {
 	udpServerWorking atomic.Bool
 	tcpServerWorking atomic.Bool
 
-	dnsAddress string
+	dnsAddress        string
+	providedListeners bool
 }
 
 type config struct {
@@ -66,14 +67,13 @@ func NewResolver(dnsAddress string) *Resolver {
 }
 
 // NewResolverFromListeners creates a resolver serving on already-open
-// listeners instead of binding sockets itself — used on Android, where :53
-// cannot be bound and the listeners live inside a netstack bridge
-// (awldns/dnsbridge). dnsAddress is what DNSAddress reports once both
-// servers are up; nothing is bound to it here.
+// listeners, such as those opened on the local netstack. DNSAddress reports
+// dnsAddress once both servers are up.
 func NewResolverFromListeners(udpConn net.PacketConn, tcpListener net.Listener, dnsAddress string) *Resolver {
 	r := newResolver(dnsAddress)
 	r.udpServer.PacketConn = udpConn
 	r.tcpServer.Listener = tcpListener
+	r.providedListeners = true
 	r.startServers()
 
 	return r
@@ -187,10 +187,17 @@ func (r *Resolver) DNSAddress() string {
 func (r *Resolver) Close() {
 	err := r.udpServer.Shutdown()
 	if err != nil {
+		// Shutdown can run before ActivateAndServe takes over the socket.
+		if r.providedListeners && r.udpServer.PacketConn != nil {
+			_ = r.udpServer.PacketConn.Close()
+		}
 		r.logger.Warnf("shutdown udp server: %v", err)
 	}
 	err = r.tcpServer.Shutdown()
 	if err != nil {
+		if r.providedListeners && r.tcpServer.Listener != nil {
+			_ = r.tcpServer.Listener.Close()
+		}
 		r.logger.Warnf("shutdown tcp server: %v", err)
 	}
 }

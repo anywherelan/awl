@@ -58,21 +58,20 @@ type Tunnel struct {
 	gatewayConnEmitter  awlevent.Emitter
 	vpnGatewayConnected atomic.Bool
 
-	// dnsHandler, when set, receives packets addressed to the in-tunnel DNS IP
-	// (the Android DNS interceptor). atomic.Pointer because the Tunnel is
-	// created before the DNS service that installs the handler.
-	dnsHandler atomic.Pointer[dnsHandler]
+	// Installed after the netstack listeners are ready, while the TUN may
+	// already be reading packets.
+	netstackHandler atomic.Pointer[netstackHandler]
 }
 
-// DNSPacketHandler receives IP packets addressed to the in-tunnel DNS IP.
-// HandlePacket must copy the packet data: the caller reuses the buffer.
-type DNSPacketHandler interface {
+// NetstackPacketHandler receives IP packets for the local netstack.
+type NetstackPacketHandler interface {
+	// HandlePacket must copy any packet data it retains past the call.
 	HandlePacket(packet []byte)
 }
 
-type dnsHandler struct {
+type netstackHandler struct {
 	ip      netip.Addr
-	handler DNSPacketHandler
+	handler NetstackPacketHandler
 }
 
 var ipv4Broadcast = netip.AddrFrom4([4]byte{255, 255, 255, 255})
@@ -106,10 +105,10 @@ func NewTunnel(p2pService P2p, device *vpn.Device, conf *config.Config, eventbus
 	return tunnel
 }
 
-// SetDNSHandler installs h as the receiver of packets addressed to dnsIP.
-// Safe to call concurrently with HandleReadPackets.
-func (t *Tunnel) SetDNSHandler(dnsIP netip.Addr, h DNSPacketHandler) {
-	t.dnsHandler.Store(&dnsHandler{ip: dnsIP, handler: h})
+// SetNetstackHandler installs h as the receiver of packets addressed to addr.
+// Safe to call concurrently with packet processing.
+func (t *Tunnel) SetNetstackHandler(addr netip.Addr, h NetstackPacketHandler) {
+	t.netstackHandler.Store(&netstackHandler{ip: addr, handler: h})
 }
 
 func (t *Tunnel) StreamHandler(stream network.Stream) {
@@ -304,7 +303,7 @@ func (t *Tunnel) HandleReadPackets(packets []*vpn.Packet) {
 	if t.isClosed.Load() {
 		return
 	}
-	dnsIntercept := t.dnsHandler.Load()
+	netstack := t.netstackHandler.Load()
 
 	for i, packet := range packets {
 		if packet == nil {
@@ -313,10 +312,18 @@ func (t *Tunnel) HandleReadPackets(packets []*vpn.Packet) {
 
 		dst := packet.DstAddr()
 
-		// DNS queries to the in-tunnel DNS IP (Android interceptor). Must come
-		// before the broadcast and gateway branches.
-		if dnsIntercept != nil && dst == dnsIntercept.ip {
-			dnsIntercept.handler.HandlePacket(packet.Packet)
+		// Netstack traffic is local, even in gateway client mode.
+		if netstack != nil && dst == netstack.ip {
+			metrics.NetstackPacketsReceivedTotal.Inc()
+			localIP := t.awlSubnet.Addr()
+			if dst.Is6() {
+				localIP = t.awlSubnet6.Addr()
+			}
+			if packet.SrcAddr() != localIP {
+				metrics.NetstackPacketsDroppedTotal.WithLabelValues("foreign_src").Inc()
+				continue
+			}
+			netstack.handler.HandlePacket(packet.Packet)
 			continue
 		}
 
@@ -798,6 +805,7 @@ func (t *Tunnel) writeInboundBatch(packets []*vpn.Packet, bufs [][]byte, senderI
 	t.peersLock.RUnlock()
 
 	allowGateway := vp.weAllowUsingAsExitNode.Load()
+	netstack := t.netstackHandler.Load()
 
 	for _, packet := range packets {
 		// Our address and our view of the sender in the packet's IP version.
@@ -829,6 +837,10 @@ func (t *Tunnel) writeInboundBatch(packets []*vpn.Packet, bufs [][]byte, senderI
 			}
 			if !sender.IsValid() {
 				metrics.VPNPacketsDroppedTotal.WithLabelValues("ipv6_disabled").Inc()
+				continue
+			}
+			if netstack != nil && packet.DstAddr() == netstack.ip {
+				metrics.VPNPacketsDroppedTotal.WithLabelValues("gateway_forward_to_netstack").Inc()
 				continue
 			}
 			packet.RewriteAddrs(sender, netip.Addr{})

@@ -54,11 +54,9 @@ type (
 		// netstackDNSIP is the in-subnet IP reserved for the awl DNS server:
 		// broadcast−1 shifted down past taken addresses. Computed once in
 		// setDefaults from the config snapshot (not serialized), fixed for the
-		// session. Reserved on every platform so it is never handed to a peer
-		// (see checkPeerAddrUnlocked), though only the Android netstack DNS
-		// interceptor (awldns/dnsbridge) actually serves on it today; kept
-		// reserved on desktop for a future userspace-netstack path. The zero
-		// Addr when the subnet has no free address.
+		// session. Every platform excludes it from peer allocations
+		// (see checkPeerAddrUnlocked). Android serves DNS on it through
+		// vpn/netstack. The zero Addr when the subnet has no free address.
 		netstackDNSIP netip.Addr
 
 		// saveTrigger carries save requests to the writer goroutine. Capacity
