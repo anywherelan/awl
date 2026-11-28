@@ -687,14 +687,7 @@ func (a *DNSService) startDNS(udpConn net.PacketConn, tcpListener net.Listener, 
 		a.conf.RUnlock()
 	}
 	a.refreshDNSConfigLocked()
-
-	awlevent.WrapSubscriptionToCallback(a.ctx, func(_ interface{}) {
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		if a.dnsResolver != nil {
-			a.refreshDNSConfigLocked()
-		}
-	}, a.eventbus, new(awlevent.KnownPeerChanged))
+	a.subscribeToDNSNamesChanges()
 
 	return nil
 }
@@ -938,6 +931,20 @@ func (a *DNSService) androidUpstreamLocked() (address, reason string) {
 		}
 	}
 	return a.configuredUpstream, "no suitable IPv4 network DNS"
+}
+
+// subscribeToDNSNamesChanges refreshes the resolver whenever the names it
+// serves change: those of known peers and our own name.
+func (a *DNSService) subscribeToDNSNamesChanges() {
+	refresh := func(_ interface{}) {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.dnsResolver != nil {
+			a.refreshDNSConfigLocked()
+		}
+	}
+	awlevent.WrapSubscriptionToCallback(a.ctx, refresh, a.eventbus, new(awlevent.KnownPeerChanged))
+	awlevent.WrapSubscriptionToCallback(a.ctx, refresh, a.eventbus, new(awlevent.NodeNameChanged))
 }
 
 func (a *DNSService) refreshDNSConfigLocked() {
