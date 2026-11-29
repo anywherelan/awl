@@ -112,7 +112,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	return &testEnv{stack: stack, clientNet: clientNet}
 }
 
-func (e *testEnv) exchange(t *testing.T, network, domain string) *dns.Msg {
+func (e *testEnv) exchange(t *testing.T, network, domain string) *dns.Msg { //nolint:unparam
 	t.Helper()
 
 	var conn net.Conn

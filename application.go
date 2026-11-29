@@ -56,6 +56,7 @@ import (
 
 const (
 	logBufSize = 1 << 20
+	dnsPort    = 53
 )
 
 //go:embed static
@@ -88,6 +89,7 @@ type Application struct {
 	// For tests only:
 	ExtraLibp2pOpts          []libp2p.Option
 	AllowEmptyBootstrapPeers bool
+	newDNSOSConfigurator     func(string, *tseventbus.Bus) (dns.OSConfigurator, error)
 
 	ctx        context.Context
 	ctxCancel  context.CancelFunc
@@ -185,6 +187,8 @@ func (a *Application) Init(ctx context.Context, tunDevice tun.Device) error {
 		}
 	}
 
+	a.Dns = NewDNSService(a.Conf, a.Eventbus, a.ctx, a.logger)
+	var systemDNSIP netip.Addr
 	if a.Conf.VPNConfig.DisableVPNInterface {
 		a.logger.Info("VPN interface is disabled from config")
 	} else {
@@ -201,12 +205,14 @@ func (a *Application) Init(ctx context.Context, tunDevice tun.Device) error {
 		}
 
 		a.Tunnel = service.NewTunnel(a.P2p, a.vpnDevice, a.Conf, a.Eventbus)
+		if !a.Conf.DNS.DisableDNS {
+			systemDNSIP = a.setupDNS()
+		}
 		go a.vpnDevice.ReadTUNPackets(a.Tunnel.HandleReadPackets)
 	}
 
 	a.P2p.Bootstrap()
 
-	a.Dns = NewDNSService(a.Conf, a.Eventbus, a.ctx, a.logger)
 	a.AuthStatus = service.NewAuthStatus(a.P2p, a.Conf, a.Eventbus)
 	a.SOCKS5 = service.NewSOCKS5(a.P2p, a.Conf, a.socketMarker())
 
@@ -245,8 +251,13 @@ func (a *Application) Init(ctx context.Context, tunDevice tun.Device) error {
 	go a.AuthStatus.BackgroundExchangeStatusInfo(a.ctx)
 	go a.SOCKS5.ServeConns(a.ctx)
 
-	if !a.Conf.DNS.DisableDNS && !a.Conf.VPNConfig.DisableVPNInterface {
-		a.setupDNS()
+	if systemDNSIP.IsValid() {
+		interfaceName, err := a.vpnDevice.InterfaceName()
+		if err != nil {
+			a.logger.Errorf("failed to get TUN interface name: %v", err)
+		} else {
+			a.Dns.setupSystemDNS(interfaceName, systemDNSIP, a.newDNSOSConfigurator)
+		}
 	}
 
 	// VPN Gateway mode setup
@@ -260,45 +271,55 @@ func (a *Application) Init(ctx context.Context, tunDevice tun.Device) error {
 	return nil
 }
 
-// setupDNS picks the platform DNS path. On Android there are no OS sockets
-// and no OS DNS configurator: the local netstack serves DNS through the TUN.
-func (a *Application) setupDNS() {
-	if runtime.GOOS == "android" {
-		a.setupDNSAndroid()
-		return
+// setupDNS starts the resolver before TUN reads and returns the IP to register
+// with the desktop OS, if any.
+func (a *Application) setupDNS() netip.Addr {
+	if runtime.GOOS != "android" && a.Conf.DNS.UseHostListener {
+		addr, err := a.Dns.startHostDNS()
+		if err != nil {
+			a.logger.Errorf("start host DNS listener: %v", err)
+			return netip.Addr{}
+		}
+		if addr.Port() != dnsPort {
+			a.logger.Warnf("DNS listens on %s. System DNS requires port %d", a.Conf.DNS.ListenAddress, dnsPort)
+			return netip.Addr{}
+		}
+		return addr.Addr()
 	}
 
-	interfaceName, err := a.vpnDevice.InterfaceName()
-	if err != nil {
-		a.logger.Errorf("failed to get TUN interface name: %v", err)
-		return
-	}
-	a.Dns.initDNS(interfaceName)
-}
-
-func (a *Application) setupDNSAndroid() {
 	dnsIP := a.Conf.NetstackDNSIP()
 	if dnsIP == nil {
 		a.logger.Errorf("no free IP for the DNS server in VPN subnet %s, DNS is disabled", a.Conf.VPNConfig.IPNet)
-		return
+		return netip.Addr{}
 	}
 	dnsAddr, ok := netip.AddrFromSlice(dnsIP.To4())
-	if !ok {
-		a.logger.Errorf("invalid DNS server IP %v, DNS is disabled", dnsIP)
-		return
+	prefix := a.Conf.VPNPrefix()
+	if !ok || !prefix.Contains(dnsAddr) || dnsAddr == prefix.Addr() {
+		a.logger.Errorf("invalid DNS server IP %v for %s, DNS is disabled", dnsIP, prefix)
+		return netip.Addr{}
 	}
 	stack, err := netstack.New(dnsAddr, a.Conf.VPNConfig.MTU, a.vpnDevice.WriteRawPacket)
 	if err != nil {
 		a.logger.Errorf("create DNS netstack, DNS is disabled: %v", err)
-		return
+		return netip.Addr{}
 	}
-	if err := a.Dns.initDNSAndroid(stack); err != nil {
+	if err := a.Dns.startNetstackDNS(stack); err != nil {
 		stack.Close()
 		a.logger.Errorf("start DNS on the netstack, DNS is disabled: %v", err)
-		return
+		return netip.Addr{}
 	}
 	a.netstack = stack
 	a.Tunnel.SetNetstackHandler(stack.Addr(), stack)
+	if runtime.GOOS == "android" {
+		// VpnService registers this address via addDnsServer before Init.
+		// The unprotected upstream socket follows the VPN in gateway client mode.
+		// TODO(android awldns): use Android's system DNS servers for LAN names.
+		a.Dns.mu.Lock()
+		a.Dns.isAwlDNSSetAsSystem = true
+		a.Dns.mu.Unlock()
+		return netip.Addr{}
+	}
+	return stack.Addr()
 }
 
 func (a *Application) SetupLoggerAndConfig(appType config.AppType) *log.ZapEventLogger {
@@ -367,6 +388,15 @@ func (a *Application) Ctx() context.Context {
 	return a.ctx
 }
 
+// NetstackDNSServerIP returns the in-tunnel DNS server address used by Android,
+// or nil when no DNS resolver is running on the netstack.
+func (a *Application) NetstackDNSServerIP() net.IP {
+	if a.netstack == nil || a.Dns.AwlDNSAddress() == "" {
+		return nil
+	}
+	return net.IP(a.netstack.Addr().AsSlice())
+}
+
 func (a *Application) Close() {
 	a.Conf.Save()
 	// Teardown VPN gateway routes first (restore direct internet before shutting down P2P)
@@ -386,6 +416,10 @@ func (a *Application) Close() {
 	}
 	metrics.StopCollecting()
 
+	// Restore system DNS while the resolver and the TUN are still reachable.
+	if a.Dns != nil {
+		a.Dns.Close()
+	}
 	if a.Tunnel != nil {
 		a.Tunnel.Close()
 	}
@@ -398,9 +432,6 @@ func (a *Application) Close() {
 		if err != nil {
 			a.logger.Errorf("closing p2p server: %v", err)
 		}
-	}
-	if a.Dns != nil {
-		a.Dns.Close()
 	}
 	if a.netstack != nil {
 		a.netstack.Close()
@@ -554,10 +585,10 @@ type DNSService struct {
 	logger   *log.ZapEventLogger
 
 	mu                  sync.Mutex
-	dnsHost             string
+	systemDNSIP         netip.Addr
 	dnsOsConfigurator   dns.OSConfigurator
 	dnsResolver         *awldns.Resolver
-	netstackDNSAddr     netip.Addr
+	configuredUpstream  string
 	upstreamDNS         string
 	isAwlDNSSetAsSystem bool
 	// forceUpstream forces the awl resolver to capture all queries
@@ -573,28 +604,76 @@ func NewDNSService(conf *config.Config, eventbus awlevent.Bus, ctx context.Conte
 	return &DNSService{conf: conf, eventbus: eventbus, ctx: ctx, logger: logger}
 }
 
-func (a *DNSService) initDNS(interfaceName string) {
+func (a *DNSService) startNetstackDNS(stack *netstack.Stack) error {
+	udpConn, err := stack.ListenUDP(dnsPort)
+	if err != nil {
+		return fmt.Errorf("listen on UDP port %d: %w", dnsPort, err)
+	}
+	tcpListener, err := stack.ListenTCP(dnsPort)
+	if err != nil {
+		_ = udpConn.Close()
+		return fmt.Errorf("listen on TCP port %d: %w", dnsPort, err)
+	}
+	addr := netip.AddrPortFrom(stack.Addr(), dnsPort)
+	return a.startDNS(udpConn, tcpListener, addr, addr)
+}
+
+// startHostDNS returns the address to query, using loopback for a wildcard bind.
+func (a *DNSService) startHostDNS() (netip.AddrPort, error) {
+	addr, err := netip.ParseAddrPort(a.conf.DNS.ListenAddress)
+	if err != nil || addr.Port() == 0 {
+		return netip.AddrPort{}, fmt.Errorf("invalid dns.listenAddress %q, expected an IP address and a nonzero port", a.conf.DNS.ListenAddress)
+	}
+	udpConn, err := net.ListenPacket("udp", addr.String())
+	if err != nil {
+		return netip.AddrPort{}, fmt.Errorf("listen on UDP %s: %w", addr, err)
+	}
+	tcpListener, err := net.Listen("tcp", addr.String())
+	if err != nil {
+		_ = udpConn.Close()
+		return netip.AddrPort{}, fmt.Errorf("listen on TCP %s: %w", addr, err)
+	}
+	queryIP := addr.Addr().Unmap()
+	switch queryIP {
+	case netip.IPv4Unspecified():
+		queryIP = netip.AddrFrom4([4]byte{127, 0, 0, 1})
+	case netip.IPv6Unspecified():
+		queryIP = netip.IPv6Loopback()
+	}
+	queryAddr := netip.AddrPortFrom(queryIP, addr.Port())
+	return queryAddr, a.startDNS(udpConn, tcpListener, addr, queryAddr)
+}
+
+func (a *DNSService) startDNS(udpConn net.PacketConn, tcpListener net.Listener, bindAddr, queryAddr netip.AddrPort) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	dnsAddr := a.conf.DNS.ListenAddress
-	dnsHost, _, err := net.SplitHostPort(dnsAddr)
+	resolver, err := awldns.NewResolverFromListeners(udpConn, tcpListener, bindAddr.String())
 	if err != nil {
-		a.logger.Errorf("invalid dns listen address %s: %v", dnsAddr, err)
-		return
+		return err
 	}
-	a.dnsHost = dnsHost
-
-	a.dnsResolver = awldns.NewResolver(dnsAddr)
-	a.upstreamDNS = a.conf.DNS.UpstreamDNSAddress
-	a.forceUpstream = a.conf.VPNGateway.ClientEnabled
+	a.dnsResolver = resolver
+	a.configuredUpstream = a.checkDNSUpstream(bindAddr, queryAddr)
+	a.upstreamDNS = a.configuredUpstream
 	a.refreshDNSConfigLocked()
 
 	awlevent.WrapSubscriptionToCallback(a.ctx, func(_ interface{}) {
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		a.refreshDNSConfigLocked()
+		if a.dnsResolver != nil {
+			a.refreshDNSConfigLocked()
+		}
 	}, a.eventbus, new(awlevent.KnownPeerChanged))
+
+	return nil
+}
+
+func (a *DNSService) setupSystemDNS(interfaceName string, ip netip.Addr, newConfigurator func(string, *tseventbus.Bus) (dns.OSConfigurator, error)) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.conf.RLock()
+	a.forceUpstream = a.conf.VPNGateway.ClientEnabled
+	a.conf.RUnlock()
 
 	// In direct mode on Linux the configurator watches /etc/resolv.conf and
 	// publishes TrampleDNS when another program overwrites it. Events come
@@ -610,55 +689,40 @@ func (a *DNSService) initDNS(interfaceName string) {
 		a.applyOSDNSConfigLocked()
 	})
 
-	tsLogger := log.Logger("ts/dnsconf")
-	a.dnsOsConfigurator, err = dns.NewOSConfigurator(func(format string, args ...interface{}) {
-		tsLogger.Infof(format, args...)
-	}, nil, dnsBus, policyclient.NoPolicyClient{}, &controlknobs.Knobs{}, interfaceName)
+	if newConfigurator == nil {
+		newConfigurator = func(interfaceName string, bus *tseventbus.Bus) (dns.OSConfigurator, error) {
+			tsLogger := log.Logger("ts/dnsconf")
+			return dns.NewOSConfigurator(tsLogger.Infof, nil, bus, policyclient.NoPolicyClient{}, &controlknobs.Knobs{}, interfaceName)
+		}
+	}
+	configurator, err := newConfigurator(interfaceName, dnsBus)
 	if err != nil {
 		a.logger.Errorf("unable to create dns os configurator: %v", err)
 		return
 	}
-
+	a.dnsOsConfigurator = configurator
+	a.systemDNSIP = ip
 	a.applyOSDNSConfigLocked()
 }
 
-// initDNSAndroid serves DNS on the application-owned netstack.
-func (a *DNSService) initDNSAndroid(stack *netstack.Stack) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
-	const port = 53
-	udpConn, err := stack.ListenUDP(port)
+func (a *DNSService) checkDNSUpstream(bindAddr, queryAddr netip.AddrPort) string {
+	upstream := a.conf.DNS.UpstreamDNSAddress
+	addr, err := netip.ParseAddrPort(upstream)
 	if err != nil {
-		return fmt.Errorf("listen on UDP port %d: %w", port, err)
+		return upstream
 	}
-	tcpListener, err := stack.ListenTCP(port)
-	if err != nil {
-		_ = udpConn.Close()
-		return fmt.Errorf("listen on TCP port %d: %w", port, err)
+	addr = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
+	bindAddr = netip.AddrPortFrom(bindAddr.Addr().Unmap(), bindAddr.Port())
+	if addr != bindAddr && addr != queryAddr {
+		return upstream
 	}
-	a.netstackDNSAddr = stack.Addr()
-	a.dnsResolver = awldns.NewResolverFromListeners(udpConn, tcpListener, netip.AddrPortFrom(stack.Addr(), port).String())
-
-	// TODO(android awldns): use the system DNS servers reported by the Android
-	// layer (ConnectivityManager network callback) as upstream, so LAN names
-	// keep resolving; for now non-.awl queries always go to the configured
-	// public upstream. In VPN gateway client mode the resolver's upstream
-	// socket is deliberately unprotected: its traffic loops back into the TUN
-	// and leaves through the gateway peer — no DNS leak.
-	a.upstreamDNS = a.conf.DNS.UpstreamDNSAddress
-	a.refreshDNSConfigLocked()
-
-	awlevent.WrapSubscriptionToCallback(a.ctx, func(_ interface{}) {
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		a.refreshDNSConfigLocked()
-	}, a.eventbus, new(awlevent.KnownPeerChanged))
-
-	// The Android host sets this same IP via addDnsServer.
-	a.isAwlDNSSetAsSystem = true
-	a.logger.Infof("DNS interceptor is set up on %s (upstream %s)", stack.Addr(), a.upstreamDNS)
-	return nil
+	fallback := netip.MustParseAddrPort(awldns.DefaultUpstreamDNSAddress)
+	if fallback == bindAddr || fallback == queryAddr {
+		a.logger.Warnf("configured DNS upstream %s points to the local resolver, set a different upstream", upstream)
+		return ""
+	}
+	a.logger.Warnf("configured DNS upstream %s points to the local resolver, using %s", upstream, fallback)
+	return awldns.DefaultUpstreamDNSAddress
 }
 
 // applyOSDNSConfigLocked (re)computes the OS DNS takeover config from the
@@ -683,7 +747,7 @@ func (a *DNSService) applyOSDNSConfigLocked() {
 		baseSearchDomains = baseOSConfig.SearchDomains
 	}
 
-	matchDomains, upstream := chooseDNSPolicy(a.forceUpstream, supportsSplitDNS, baseNameservers, a.conf.DNS.UpstreamDNSAddress)
+	matchDomains, upstream := chooseDNSPolicy(a.forceUpstream, supportsSplitDNS, baseNameservers, a.configuredUpstream, a.systemDNSIP)
 	a.upstreamDNS = upstream
 	a.refreshDNSConfigLocked()
 
@@ -700,7 +764,7 @@ func (a *DNSService) applyOSDNSConfigLocked() {
 	// Config.DNSNamesMapping — that would make the admin UI name resolvable even
 	// when the awl :53 resolver itself is not reachable.
 	newOSConfig := dns.OSConfig{
-		Nameservers:   []netip.Addr{netip.MustParseAddr(a.dnsHost)},
+		Nameservers:   []netip.Addr{a.systemDNSIP},
 		SearchDomains: baseSearchDomains,
 		MatchDomains:  matchDomains,
 	}
@@ -725,7 +789,7 @@ func (a *DNSService) applyOSDNSConfigLocked() {
 //   - split-DNS unsupported: capture everything and forward to the system's
 //     first base nameserver, falling back to the configured default when the OS
 //     reports none.
-func chooseDNSPolicy(forceUpstream, supportsSplitDNS bool, base []netip.Addr, upstreamCfg string) (matchDomains []dnsname.FQDN, upstream string) {
+func chooseDNSPolicy(forceUpstream, supportsSplitDNS bool, base []netip.Addr, upstreamCfg string, listenerIP netip.Addr) (matchDomains []dnsname.FQDN, upstream string) {
 	awlFQDN, err := dnsname.ToFQDN(awldns.LocalDomain)
 	if err != nil {
 		panic(err)
@@ -737,12 +801,15 @@ func chooseDNSPolicy(forceUpstream, supportsSplitDNS bool, base []netip.Addr, up
 	if supportsSplitDNS {
 		return []dnsname.FQDN{awlFQDN}, upstreamCfg
 	}
-	// no split DNS: capture everything, forward to the system's base resolver
-	if len(base) == 0 {
-		return nil, upstreamCfg
-	}
+	// No split DNS: use the first base nameserver other than our own
+	// listener, which can remain in the OS configuration after a crash.
 	// TODO: use all nameservers in awldns resolver proxy
-	return nil, net.JoinHostPort(base[0].String(), awldns.DefaultDNSPort)
+	for _, addr := range base {
+		if addr.Unmap() != listenerIP {
+			return nil, net.JoinHostPort(addr.String(), awldns.DefaultDNSPort)
+		}
+	}
+	return nil, upstreamCfg
 }
 
 // ForceUpstreamDNS toggles full-capture mode where the awl resolver intercepts
@@ -788,13 +855,13 @@ func (a *DNSService) Close() {
 	}
 	if a.dnsResolver != nil {
 		a.dnsResolver.Close()
+		a.dnsResolver = nil
 	}
-	a.netstackDNSAddr = netip.Addr{}
+	a.isAwlDNSSetAsSystem = false
 }
 
 // AwlDNSAddress returns the resolver address (ip:port) to display in the
-// status API/UI/CLI, empty until both resolver servers are up. Not the
-// host-wiring IP — for that see NetstackDNSServerIP.
+// status API/UI/CLI, empty until both resolver servers are up.
 func (a *DNSService) AwlDNSAddress() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -808,14 +875,6 @@ func (a *DNSService) IsAwlDNSSetAsSystem() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.isAwlDNSSetAsSystem
-}
-
-// NetstackDNSServerIP returns the in-tunnel IP owned by the running DNS
-// interceptor (Android), nil when the interceptor is not set up.
-func (a *DNSService) NetstackDNSServerIP() net.IP {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return net.IP(a.netstackDNSAddr.AsSlice())
 }
 
 // configMetricsAdapter implements metrics.ConfigMetrics by combining Config and AuthStatus.

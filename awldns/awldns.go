@@ -1,6 +1,7 @@
 package awldns
 
 import (
+	"fmt"
 	"net"
 	"net/netip"
 	"strconv"
@@ -42,8 +43,7 @@ type Resolver struct {
 	udpServerWorking atomic.Bool
 	tcpServerWorking atomic.Bool
 
-	dnsAddress        string
-	providedListeners bool
+	dnsAddress string
 }
 
 type config struct {
@@ -53,30 +53,24 @@ type config struct {
 	reverseMapping  map[netip.Addr]string
 }
 
-// NewResolver creates a resolver that binds its own UDP and TCP sockets on
-// dnsAddress (host:port).
-func NewResolver(dnsAddress string) *Resolver {
-	r := newResolver(dnsAddress)
-	r.udpServer.Addr = dnsAddress
-	r.udpServer.Net = netUDP
-	r.tcpServer.Addr = dnsAddress
-	r.tcpServer.Net = netTCP
-	r.startServers()
-
-	return r
-}
-
-// NewResolverFromListeners creates a resolver serving on already-open
-// listeners, such as those opened on the local netstack. DNSAddress reports
-// dnsAddress once both servers are up.
-func NewResolverFromListeners(udpConn net.PacketConn, tcpListener net.Listener, dnsAddress string) *Resolver {
+// NewResolverFromListeners takes ownership of both listeners and starts
+// serving before it returns. DNSAddress reports dnsAddress while both
+// servers are running.
+func NewResolverFromListeners(udpConn net.PacketConn, tcpListener net.Listener, dnsAddress string) (*Resolver, error) {
 	r := newResolver(dnsAddress)
 	r.udpServer.PacketConn = udpConn
 	r.tcpServer.Listener = tcpListener
-	r.providedListeners = true
-	r.startServers()
-
-	return r
+	if err := r.startServer(r.udpServer, netUDP, &r.udpServerWorking); err != nil {
+		_ = udpConn.Close()
+		_ = tcpListener.Close()
+		return nil, err
+	}
+	if err := r.startServer(r.tcpServer, netTCP, &r.tcpServerWorking); err != nil {
+		_ = r.udpServer.Shutdown()
+		_ = tcpListener.Close()
+		return nil, err
+	}
+	return r, nil
 }
 
 func newResolver(dnsAddress string) *Resolver {
@@ -98,48 +92,34 @@ func newResolver(dnsAddress string) *Resolver {
 	mux.HandleFunc(strings.TrimPrefix(ptrV6Suffix, "."), r.ptrHandler)
 	mux.HandleFunc(".", r.dnsProxyHandler)
 
-	r.udpServer = &dns.Server{
-		Handler: mux,
-		NotifyStartedFunc: func() {
-			r.logger.Infof("udp server has started on %s", dnsAddress)
-			r.udpServerWorking.Store(true)
-		},
-	}
-	r.tcpServer = &dns.Server{
-		Handler: mux,
-		NotifyStartedFunc: func() {
-			r.logger.Infof("tcp server has started on %s", dnsAddress)
-			r.tcpServerWorking.Store(true)
-		},
-	}
-
+	r.udpServer = &dns.Server{Handler: mux}
+	r.tcpServer = &dns.Server{Handler: mux}
 	return r
 }
 
-func (r *Resolver) startServers() {
-	go func() {
-		err := serveDNSServer(r.udpServer)
-		if err != nil {
-			r.logger.Errorf("serve udp server: %v", err)
-		}
-		r.udpServerWorking.Store(false)
-	}()
-	go func() {
-		err := serveDNSServer(r.tcpServer)
-		if err != nil {
-			r.logger.Errorf("serve tcp server: %v", err)
-		}
-		r.tcpServerWorking.Store(false)
-	}()
-}
-
-// serveDNSServer serves srv either on a provided listener (PacketConn or
-// Listener set) or on a socket it binds itself (Addr and Net set).
-func serveDNSServer(srv *dns.Server) error {
-	if srv.PacketConn != nil || srv.Listener != nil {
-		return srv.ActivateAndServe()
+func (r *Resolver) startServer(server *dns.Server, network string, working *atomic.Bool) error {
+	ready := make(chan struct{})
+	stopped := make(chan error, 1)
+	server.NotifyStartedFunc = func() {
+		working.Store(true)
+		close(ready)
+		r.logger.Infof("%s server has started on %s", network, r.dnsAddress)
 	}
-	return srv.ListenAndServe()
+	go func() {
+		err := server.ActivateAndServe()
+		working.Store(false)
+		stopped <- err
+		if err != nil {
+			r.logger.Errorf("serve %s on %s: %v", network, r.dnsAddress, err)
+		}
+	}()
+
+	select {
+	case <-ready:
+		return nil
+	case err := <-stopped:
+		return fmt.Errorf("serve %s on %s: %w", network, r.dnsAddress, err)
+	}
 }
 
 // ReceiveConfiguration replaces the names the resolver serves: namesMapping
@@ -187,17 +167,10 @@ func (r *Resolver) DNSAddress() string {
 func (r *Resolver) Close() {
 	err := r.udpServer.Shutdown()
 	if err != nil {
-		// Shutdown can run before ActivateAndServe takes over the socket.
-		if r.providedListeners && r.udpServer.PacketConn != nil {
-			_ = r.udpServer.PacketConn.Close()
-		}
 		r.logger.Warnf("shutdown udp server: %v", err)
 	}
 	err = r.tcpServer.Shutdown()
 	if err != nil {
-		if r.providedListeners && r.tcpServer.Listener != nil {
-			_ = r.tcpServer.Listener.Close()
-		}
 		r.logger.Warnf("shutdown tcp server: %v", err)
 	}
 }

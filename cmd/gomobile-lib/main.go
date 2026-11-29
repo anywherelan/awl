@@ -233,7 +233,7 @@ func GetTunnelStats() *TunnelStats {
 // subnet, or the running server has no active interceptor.
 func DnsServerIP() string {
 	if globalApp != nil && globalApp.Dns != nil {
-		ip := globalApp.Dns.NetstackDNSServerIP()
+		ip := globalApp.NetstackDNSServerIP()
 		if ip == nil {
 			return ""
 		}

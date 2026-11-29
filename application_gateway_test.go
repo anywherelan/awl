@@ -1234,7 +1234,7 @@ func TestGatewayDropsForwardToNetstack(t *testing.T) {
 		c.VPNConfig.IPNet = "10.10.0.1/24"
 	})
 	exitNode := ts.NewTestPeer(true)
-	exitNode.app.setupDNSAndroid()
+	exitNode.app.setupDNS()
 	ts.NotNil(exitNode.app.netstack)
 	exitNode.app.Tunnel.SetVPNGatewayServerEnabled(true)
 	ts.makeFriends(client, exitNode)
