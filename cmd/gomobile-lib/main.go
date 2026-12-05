@@ -262,3 +262,11 @@ func SetPrivateDNSStrict(strict bool) {
 		globalApp.Dns.SetPrivateDNSStrict(strict)
 	}
 }
+
+// NotifyNetworkChanged tells the running backend to retry known and bootstrap
+// peers after Android switches networks or regains connectivity.
+func NotifyNetworkChanged() {
+	if globalApp != nil && globalApp.P2p != nil {
+		globalApp.P2p.NotifyNetworkChanged()
+	}
+}
