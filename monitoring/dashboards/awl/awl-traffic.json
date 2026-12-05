@@ -999,7 +999,7 @@
     {
       "type": "timeseries",
       "title": "Errors and drops",
-      "description": "Intercepted packets: DNS taken from the tunnel on Android.",
+      "description": "DNS upstream errors and packets between the local netstack and TUN.",
       "id": 15,
       "datasource": {
         "type": "prometheus",
@@ -1061,8 +1061,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (instance, reason) (rate(awl_dns_intercept_dropped_total{instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "intercept dropped {{reason}} {{instance}}",
+          "expr": "sum by (instance, reason) (rate(awl_netstack_packets_dropped_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "netstack dropped {{reason}} {{instance}}",
           "range": true,
           "refId": "B"
         },
@@ -1072,10 +1072,21 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (instance) (rate(awl_dns_intercept_packets_total{instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "intercepted packets {{instance}}",
+          "expr": "sum by (instance) (rate(awl_netstack_packets_received_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "netstack received {{instance}}",
           "range": true,
           "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (instance) (rate(awl_netstack_packets_sent_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "netstack sent {{instance}}",
+          "range": true,
+          "refId": "D"
         }
       ]
     },

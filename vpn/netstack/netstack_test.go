@@ -1,4 +1,4 @@
-package dnsbridge_test
+package netstack_test
 
 import (
 	"bytes"
@@ -10,9 +10,9 @@ import (
 
 	"github.com/miekg/dns"
 	"github.com/stretchr/testify/require"
-	"golang.zx2c4.com/wireguard/tun/netstack"
+	wgnetstack "golang.zx2c4.com/wireguard/tun/netstack"
 
-	"github.com/anywherelan/awl/awldns/dnsbridge"
+	"github.com/anywherelan/awl/vpn/netstack"
 )
 
 const (
@@ -26,32 +26,32 @@ var (
 	dnsIP    = netip.MustParseAddr("10.66.255.254")
 )
 
-// testEnv wires a Bridge to a second netstack acting as the querying client:
-// packets the client stack emits are fed into Bridge.HandlePacket (through a
+// testEnv wires a stack to a second netstack acting as the querying client:
+// packets the client stack emits are fed into Stack.HandlePacket (through a
 // reused buffer — exercising HandlePacket's copy semantics), and packets the
-// bridge emits are injected back into the client stack. A dns.Server with a
-// static A-record handler serves the bridge listeners, mirroring how awldns
+// stack emits are injected back into the client stack. A dns.Server with a
+// static A-record handler serves the stack listeners, mirroring how awldns
 // will use them.
 type testEnv struct {
-	bridge    *dnsbridge.Bridge
-	clientNet *netstack.Net
+	stack     *netstack.Stack
+	clientNet *wgnetstack.Net
 }
 
 func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 
-	clientDev, clientNet, err := netstack.CreateNetTUN([]netip.Addr{clientIP}, nil, testMTU)
+	clientDev, clientNet, err := wgnetstack.CreateNetTUN([]netip.Addr{clientIP}, nil, testMTU)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = clientDev.Close() })
 
-	bridge, err := dnsbridge.New(dnsIP, testMTU, func(packet []byte) error {
+	stack, err := netstack.New(dnsIP, testMTU, func(packet []byte) error {
 		_, writeErr := clientDev.Write([][]byte{bytes.Clone(packet)}, 0)
 		return writeErr
 	})
 	require.NoError(t, err)
-	t.Cleanup(bridge.Close)
+	t.Cleanup(stack.Close)
 
-	// Client stack → bridge. The single read buffer is deliberately reused
+	// Client stack → stack. The single read buffer is deliberately reused
 	// between iterations: HandlePacket must copy the data.
 	go func() {
 		bufs := [][]byte{make([]byte, testMTU)}
@@ -62,7 +62,7 @@ func newTestEnv(t *testing.T) *testEnv {
 				return
 			}
 			for i := 0; i < n; i++ {
-				bridge.HandlePacket(bufs[i][:sizes[i]])
+				stack.HandlePacket(bufs[i][:sizes[i]])
 			}
 		}
 	}()
@@ -82,19 +82,37 @@ func newTestEnv(t *testing.T) *testEnv {
 		_ = w.WriteMsg(m)
 	})
 
-	udpServer := &dns.Server{PacketConn: bridge.UDPConn(), Handler: handler}
+	udpConn, err := stack.ListenUDP(53)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = udpConn.Close() })
+	tcpListener, err := stack.ListenTCP(53)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tcpListener.Close() })
+	udpReady := make(chan struct{})
+	udpServer := &dns.Server{PacketConn: udpConn, Handler: handler, NotifyStartedFunc: func() { close(udpReady) }}
 	go func() { _ = udpServer.ActivateAndServe() }()
-	tcpServer := &dns.Server{Listener: bridge.TCPListener(), Handler: handler}
+	tcpReady := make(chan struct{})
+	tcpServer := &dns.Server{Listener: tcpListener, Handler: handler, NotifyStartedFunc: func() { close(tcpReady) }}
 	go func() { _ = tcpServer.ActivateAndServe() }()
 	t.Cleanup(func() {
 		_ = udpServer.Shutdown()
 		_ = tcpServer.Shutdown()
 	})
 
-	return &testEnv{bridge: bridge, clientNet: clientNet}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, ready := range []chan struct{}{udpReady, tcpReady} {
+		select {
+		case <-ready:
+		case <-ctx.Done():
+			t.Fatal("DNS server did not start")
+		}
+	}
+
+	return &testEnv{stack: stack, clientNet: clientNet}
 }
 
-func (e *testEnv) exchange(t *testing.T, network, domain string) *dns.Msg {
+func (e *testEnv) exchange(t *testing.T, network, domain string) *dns.Msg { //nolint:unparam
 	t.Helper()
 
 	var conn net.Conn
@@ -176,19 +194,88 @@ func TestClosedPortRejectedQuickly(t *testing.T) {
 }
 
 func TestCloseIdempotentAndSafe(t *testing.T) {
-	bridge, err := dnsbridge.New(dnsIP, testMTU, func([]byte) error { return nil })
+	stack, err := netstack.New(dnsIP, testMTU, func([]byte) error { return nil })
 	require.NoError(t, err)
 
-	bridge.Close()
-	bridge.Close()
+	stack.Close()
+	stack.Close()
 	// Packets after close are silently dropped.
-	bridge.HandlePacket([]byte{0x45, 0x00})
+	stack.HandlePacket([]byte{0x45, 0x00})
 }
 
-func TestDNSIP(t *testing.T) {
-	bridge, err := dnsbridge.New(dnsIP, testMTU, func([]byte) error { return nil })
+func TestAddr(t *testing.T) {
+	stack, err := netstack.New(dnsIP, testMTU, func([]byte) error { return nil })
 	require.NoError(t, err)
-	t.Cleanup(bridge.Close)
+	t.Cleanup(stack.Close)
 
-	require.Equal(t, dnsIP, bridge.DNSIP())
+	require.Equal(t, dnsIP, stack.Addr())
+}
+
+func TestListenOnTwoTCPPorts(t *testing.T) {
+	env := newTestEnv(t)
+	listener, err := env.stack.ListenTCP(80)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+
+	resp := env.exchange(t, "tcp", "peer.awl")
+	require.Len(t, resp.Answer, 1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := env.clientNet.DialContextTCPAddrPort(ctx, netip.AddrPortFrom(dnsIP, 80))
+	require.NoError(t, err)
+	defer conn.Close()
+	accepted, err := listener.Accept()
+	require.NoError(t, err)
+	defer accepted.Close()
+	require.Equal(t, netip.AddrPortFrom(dnsIP, 80).String(), accepted.LocalAddr().String())
+}
+
+func TestCloseWhileHandlingPackets(t *testing.T) {
+	// An IPv4 UDP packet from 10.66.0.1:40000 to the closed port
+	// 10.66.255.254:9999. It makes the stack emit an ICMP response.
+	packet := []byte{
+		0x45, 0x00, 0x00, 0x1c, 0x00, 0x00, 0x00, 0x00, 0x40, 0x11, 0x66, 0x4e,
+		0x0a, 0x42, 0x00, 0x01, 0x0a, 0x42, 0xff, 0xfe,
+		0x9c, 0x40, 0x27, 0x0f, 0x00, 0x08, 0x00, 0x00,
+	}
+
+	emitted := make(chan struct{}, 1)
+	stack, err := netstack.New(dnsIP, testMTU, func([]byte) error {
+		select {
+		case emitted <- struct{}{}:
+		default:
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	t.Cleanup(stack.Close)
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				stack.HandlePacket(packet)
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		close(stop)
+		<-done
+	})
+
+	select {
+	case <-emitted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stack did not emit a response")
+	}
+
+	stack.Close()
+	_, err = stack.ListenUDP(53)
+	require.ErrorIs(t, err, net.ErrClosed)
 }

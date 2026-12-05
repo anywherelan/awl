@@ -1221,11 +1221,11 @@ func TestGatewayDNSInterception(t *testing.T) {
 
 	intercepted := make(chan []byte, 16)
 	dnsAddr, _ := netip.AddrFromSlice(dnsIP)
-	client.app.Tunnel.SetDNSHandler(dnsAddr, dnsHandlerFunc(func(packet []byte) {
+	client.app.Tunnel.SetNetstackHandler(dnsAddr, netstackHandlerFunc(func(packet []byte) {
 		intercepted <- append([]byte{}, packet...)
 	}))
 
-	dnsPacket := testPacketWithDest(0, dnsIP.String())
+	dnsPacket := testPacketWithSrcDest(0, ownIP(client), dnsIP.String())
 	client.tun.Outbound <- [][]byte{dnsPacket}
 
 	select {
@@ -1234,4 +1234,30 @@ func TestGatewayDNSInterception(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		ts.FailNow("dns packet was not intercepted in gateway client mode")
 	}
+}
+
+// The client uses a different AWL subnet, so it forwards packets destined to
+// the exit node's netstack IP as gateway traffic.
+func TestGatewayDropsForwardToNetstack(t *testing.T) {
+	ts := NewTestSuite(t)
+	client := ts.NewTestPeerWithConfig(func(c *config.Config) {
+		c.VPNConfig.IPNet = "10.10.0.1/24"
+	})
+	exitNode := ts.NewTestPeer(true)
+	exitNode.app.setupDNS()
+	ts.NotNil(exitNode.app.netstack)
+	exitNode.app.Tunnel.SetVPNGatewayServerEnabled(true)
+	ts.makeFriends(client, exitNode)
+	grantExitNodePermission(ts, exitNode, client)
+	ts.NoError(client.app.Tunnel.SetVPNGatewayPeer(exitNode.app.P2p.PeerID()))
+
+	inbound := captureInbound(exitNode, 2)
+	toNetstack := testPacketWithSrcDest(gatewayTestPacketSize, ownIP(client), exitNode.app.netstack.Addr().String())
+	toInternet := testPacketWithSrcDest(gatewayTestPacketSize, ownIP(client), internetIP)
+	client.tun.Outbound <- [][]byte{toNetstack, toInternet}
+
+	raw, ok := recvPacketWithTimeout(inbound)
+	ts.True(ok, "internet packet should be forwarded")
+	_, dst := parsePacketIPs(raw)
+	ts.Equal(internetIP, dst.String(), "only the internet packet should reach the exit node TUN")
 }

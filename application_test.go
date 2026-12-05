@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	tsdns "github.com/anywherelan/ts-dns/net/dns"
+	tseventbus "github.com/anywherelan/ts-dns/util/eventbus"
 	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/host"
@@ -25,6 +27,7 @@ import (
 	libp2pProtocol "github.com/libp2p/go-libp2p/core/protocol"
 	rcmgr "github.com/libp2p/go-libp2p/p2p/host/resource-manager"
 	"github.com/miekg/dns"
+	"github.com/multiformats/go-multiaddr"
 	"github.com/quic-go/quic-go/integrationtests/tools/israce"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -2823,6 +2826,7 @@ func TestMetricsEndpointKadDHT(t *testing.T) {
 
 func TestChooseDNSPolicy(t *testing.T) {
 	const upstreamCfg = "9.9.9.9:53"
+	listenerIP := netip.MustParseAddr("10.95.255.254")
 	base := []netip.Addr{netip.MustParseAddr("192.168.0.1"), netip.MustParseAddr("8.8.8.8")}
 
 	tests := []struct {
@@ -2866,6 +2870,18 @@ func TestChooseDNSPolicy(t *testing.T) {
 			wantUpstream:     "192.168.0.1:" + awldns.DefaultDNSPort,
 		},
 		{
+			name:            "no split dns skips our own address in the base config",
+			base:            []netip.Addr{listenerIP, base[0]},
+			wantCapturesAll: true,
+			wantUpstream:    "192.168.0.1:" + awldns.DefaultDNSPort,
+		},
+		{
+			name:            "no split dns with only our own address falls back to configured upstream",
+			base:            []netip.Addr{listenerIP},
+			wantCapturesAll: true,
+			wantUpstream:    upstreamCfg,
+		},
+		{
 			name:             "no split dns with empty base falls back to configured upstream",
 			forceUpstream:    false,
 			supportsSplitDNS: false,
@@ -2877,7 +2893,7 @@ func TestChooseDNSPolicy(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			matchDomains, upstream := chooseDNSPolicy(tt.forceUpstream, tt.supportsSplitDNS, tt.base, upstreamCfg)
+			matchDomains, upstream := chooseDNSPolicy(tt.forceUpstream, tt.supportsSplitDNS, tt.base, upstreamCfg, listenerIP)
 
 			gotCapturesAll := matchDomains == nil
 			if gotCapturesAll != tt.wantCapturesAll {
@@ -2896,14 +2912,14 @@ func TestChooseDNSPolicy(t *testing.T) {
 	}
 }
 
-// dnsHandlerFunc adapts a function to service.DNSPacketHandler.
-type dnsHandlerFunc func(packet []byte)
+// netstackHandlerFunc adapts a function to service.NetstackPacketHandler.
+type netstackHandlerFunc func(packet []byte)
 
-func (f dnsHandlerFunc) HandlePacket(packet []byte) { f(packet) }
+func (f netstackHandlerFunc) HandlePacket(packet []byte) { f(packet) }
 
-// TestDNSHandlerTunnelFilter checks the Tunnel-side interceptor filter alone:
-// only packets addressed to the DNS IP reach the installed handler.
-func TestDNSHandlerTunnelFilter(t *testing.T) {
+// TestNetstackHandlerTunnelFilter checks that only packets from our AWL IP
+// to the netstack address reach the installed handler.
+func TestNetstackHandlerTunnelFilter(t *testing.T) {
 	ts := NewTestSuite(t)
 	peer1 := ts.NewTestPeer(true)
 
@@ -2912,73 +2928,84 @@ func TestDNSHandlerTunnelFilter(t *testing.T) {
 
 	intercepted := make(chan []byte, 16)
 	dnsAddr, _ := netip.AddrFromSlice(dnsIP)
-	peer1.app.Tunnel.SetDNSHandler(dnsAddr, dnsHandlerFunc(func(packet []byte) {
+	peer1.app.Tunnel.SetNetstackHandler(dnsAddr, netstackHandlerFunc(func(packet []byte) {
 		intercepted <- append([]byte{}, packet...)
 	}))
 
-	dnsPacket := testPacketWithDest(0, dnsIP.String())
-	// Must not reach the handler: unknown peer IP and broadcast.
-	otherPacket := testPacketWithDest(0, "10.66.0.50")
-	broadcastPacket := testPacketWithDest(0, "10.95.255.255")
-	peer1.tun.Outbound <- [][]byte{dnsPacket, otherPacket, broadcastPacket}
+	netstackPacket := testPacketWithSrcDest(0, ownIP(peer1), dnsIP.String())
+	foreignPacket := testPacketWithSrcDest(0, "192.168.0.1", dnsIP.String())
+	otherPacket := testPacketWithSrcDest(0, ownIP(peer1), "10.66.0.50")
+	broadcastPacket := testPacketWithSrcDest(0, ownIP(peer1), "10.95.255.255")
+	peer1.tun.Outbound <- [][]byte{foreignPacket, otherPacket, broadcastPacket, netstackPacket}
 
 	select {
 	case got := <-intercepted:
-		ts.Equal(dnsPacket, got)
+		ts.Equal(netstackPacket, got)
 	case <-time.After(5 * time.Second):
-		ts.FailNow("dns packet was not intercepted")
-	}
-
-	select {
-	case got := <-intercepted:
-		_, dst := parsePacketIPs(got)
-		ts.FailNowf("unexpected packet reached dns handler", "dst %s", dst)
-	case <-time.After(200 * time.Millisecond):
+		ts.FailNow("packet to the netstack was not intercepted")
 	}
 }
 
-// TestDNSAndroidInterceptor runs the Android DNS path end-to-end over the
-// TestTUN: a raw UDP DNS query for a peer name goes into the TUN read path,
-// through the interceptor into the netstack bridge and the awldns resolver,
-// and the response packet comes back out of the TUN write path.
-func TestDNSAndroidInterceptor(t *testing.T) {
+type testDNSOSConfigurator struct {
+	configs []tsdns.OSConfig
+}
+
+func (c *testDNSOSConfigurator) SetDNS(cfg tsdns.OSConfig) error {
+	c.configs = append(c.configs, cfg)
+	return nil
+}
+
+func (*testDNSOSConfigurator) SupportsSplitDNS() bool { return true }
+func (*testDNSOSConfigurator) GetBaseConfig() (tsdns.OSConfig, error) {
+	return tsdns.OSConfig{}, tsdns.ErrGetBaseConfigNotSupported
+}
+func (*testDNSOSConfigurator) Close() error { return nil }
+
+// The first DNS packet is queued before Init. The resolver must answer it
+// through the TUN, and the OS configurator must publish the same address.
+func TestDNSNetstackAtStartup(t *testing.T) {
 	ts := NewTestSuite(t)
-
-	peer1 := ts.NewTestPeer(true)
 	peer2 := ts.NewTestPeer(true)
-	ts.makeFriends(peer2, peer1)
-
-	// In production Application.Init wires this behind runtime.GOOS ==
-	// "android"; the test drives the same code path directly.
-	peer1.app.Dns.initDNSAndroid(peer1.app.vpnDevice, peer1.app.Tunnel)
-
-	dnsIP := peer1.app.Conf.NetstackDNSIP()
-	ts.NotNil(dnsIP)
-	dnsAddress := net.JoinHostPort(dnsIP.String(), awldns.DefaultDNSPort)
-	ts.Eventually(func() bool {
-		return peer1.app.Dns.AwlDNSAddress() == dnsAddress
-	}, 5*time.Second, 10*time.Millisecond)
-	ts.True(peer1.app.Dns.IsAwlDNSSetAsSystem())
-	// The running interceptor reports the same IP the config computes
-	// (what gomobile's DnsServerIP relies on in the reconfigure_vpn flow).
-	ts.Equal(dnsIP, peer1.app.Dns.NetstackDNSServerIP())
-
-	knownPeer, exists := peer1.app.Conf.GetPeer(peer2.PeerID())
-	ts.True(exists)
-	ts.NotEmpty(knownPeer.DomainName)
-
-	inbound := make(chan []byte, 100)
-	peer1.tun.SetInboundCapture(0, inbound)
+	testTUN := NewTestTUN()
+	inbound := make(chan []byte, 16)
+	testTUN.SetInboundCapture(0, inbound)
 
 	query := new(dns.Msg)
-	query.SetQuestion(knownPeer.DomainName+".awl.", dns.TypeA)
+	query.SetQuestion("laptop.awl.", dns.TypeA)
 	payload, err := query.Pack()
 	ts.NoError(err)
-
-	localIP := net.IP(peer1.app.Conf.VPNPrefix().Addr().AsSlice())
+	localIP := net.IP{10, 66, 0, 1}
 	const clientPort = 40000
-	queryPacket := testUDPPacket(localIP, dnsIP, clientPort, 53, payload)
-	peer1.tun.Outbound <- [][]byte{queryPacket}
+	const peerIP = "10.66.0.2"
+	var dnsIP net.IP
+	osDNS := &testDNSOSConfigurator{}
+	listenAddrs := []multiaddr.Multiaddr{multiaddr.StringCast("/ip4/127.0.0.1/tcp/0")}
+	peer1, err := ts.buildTestPeer(true, listenAddrs, nil, func(c *config.Config) {
+		c.VPNConfig.IPNet = localIP.String() + "/11"
+		c.KnownPeers[peer2.PeerID()] = config.KnownPeer{
+			PeerID: peer2.PeerID(), DomainName: "laptop", IPAddr: peerIP,
+		}
+		c.DNS.DisableDNS = false
+		// An old listenAddress alone still selects the default netstack listener.
+		c.DNS.ListenAddress = "invalid"
+		dnsIP = c.NetstackDNSIP()
+		ts.NotNil(dnsIP)
+		testTUN.outboundBuf = [][]byte{testUDPPacket(localIP, dnsIP, clientPort, 53, payload)}
+	}, func(a *Application) {
+		a.newDNSOSConfigurator = func(string, *tseventbus.Bus) (tsdns.OSConfigurator, error) {
+			return osDNS, nil
+		}
+	}, testTUN)
+	ts.NoError(err)
+	ts.Equal(net.JoinHostPort(dnsIP.String(), awldns.DefaultDNSPort), peer1.app.Dns.AwlDNSAddress())
+	ts.Equal(dnsIP, peer1.app.NetstackDNSServerIP())
+	ts.True(peer1.app.Dns.IsAwlDNSSetAsSystem())
+	if runtime.GOOS != "android" {
+		ts.Len(osDNS.configs, 1)
+		ts.Equal([]netip.Addr{netip.MustParseAddr(dnsIP.String())}, osDNS.configs[0].Nameservers)
+		ts.Len(osDNS.configs[0].MatchDomains, 1)
+		ts.Equal(awldns.LocalDomain, osDNS.configs[0].MatchDomains[0].WithoutTrailingDot())
+	}
 
 	timeout := time.After(10 * time.Second)
 	for {
@@ -3007,9 +3034,66 @@ func TestDNSAndroidInterceptor(t *testing.T) {
 		ts.Len(resp.Answer, 1)
 		aRecord, ok := resp.Answer[0].(*dns.A)
 		ts.True(ok)
-		ts.Equal(knownPeer.IPAddr, aRecord.A.String())
+		ts.Equal(peerIP, aRecord.A.String())
 		return
 	}
+}
+
+func TestDNSHostListener(t *testing.T) {
+	if runtime.GOOS == "android" {
+		t.Skip("Android DNS always uses the netstack")
+	}
+	ts := NewTestSuite(t)
+	var bindAddr, queryAddr string
+	peer := ts.NewTestPeerWithAppConfig(func(c *config.Config) {
+		port := freeDNSHostPort(t)
+		bindAddr = netip.AddrPortFrom(netip.IPv4Unspecified(), port).String()
+		queryAddr = netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port).String()
+		c.DNS.DisableDNS = false
+		c.DNS.UseHostListener = true
+		c.DNS.ListenAddress = bindAddr
+		c.DNS.UpstreamDNSAddress = queryAddr
+	}, func(a *Application) {
+		a.newDNSOSConfigurator = func(string, *tseventbus.Bus) (tsdns.OSConfigurator, error) {
+			t.Fatal("a custom DNS port must not be installed as the system resolver")
+			//nolint
+			return nil, nil
+		}
+	})
+	ts.Nil(peer.app.NetstackDNSServerIP())
+	ts.Equal(bindAddr, peer.app.Dns.AwlDNSAddress())
+	ts.False(peer.app.Dns.IsAwlDNSSetAsSystem())
+	ts.Equal(awldns.DefaultUpstreamDNSAddress, peer.app.Dns.configuredUpstream)
+
+	for _, network := range []string{"udp", "tcp"} {
+		query := new(dns.Msg)
+		query.SetQuestion("admin.awl.", dns.TypeA)
+		response, _, err := (&dns.Client{Net: network, Timeout: 5 * time.Second}).Exchange(query, queryAddr)
+		ts.NoError(err)
+		ts.Len(response.Answer, 1)
+		ts.Equal(config.AdminHttpServerIP, response.Answer[0].(*dns.A).A.String())
+	}
+}
+
+func freeDNSHostPort(t *testing.T) uint16 {
+	t.Helper()
+	var lastErr error
+	for range 50 {
+		//nolint:gosec
+		tcp, err := net.Listen("tcp", "0.0.0.0:0")
+		require.NoError(t, err)
+		port := uint16(tcp.Addr().(*net.TCPAddr).Port)
+		addr := netip.AddrPortFrom(netip.IPv4Unspecified(), port)
+		udp, err := net.ListenPacket("udp", addr.String())
+		require.NoError(t, tcp.Close())
+		if err == nil {
+			require.NoError(t, udp.Close())
+			return port
+		}
+		lastErr = err
+	}
+	t.Fatalf("could not find a port for both DNS listeners: %v", lastErr)
+	return 0
 }
 
 // TestResourceLimitsCapInboundStreams: once maxInbound streams of a protocol

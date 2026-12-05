@@ -171,9 +171,8 @@ func (c *Config) DerivedVPNAddr() (netip.Addr, bool) {
 
 // NetstackDNSIP returns the in-subnet IP reserved for the awl DNS server,
 // computed once in setDefaults and fixed for the session (see the
-// netstackDNSIP field). nil when the subnet has no free address, in which case
-// DNS is disabled. Used on Android, where DNS queries to it are intercepted
-// inside the tunnel.
+// netstackDNSIP field). Returns nil when the subnet has no free address.
+// The netstack resolver handles packets to this address inside the tunnel.
 func (c *Config) NetstackDNSIP() net.IP {
 	c.RLock()
 	defer c.RUnlock()
