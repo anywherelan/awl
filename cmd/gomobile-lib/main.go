@@ -5,7 +5,9 @@ package anywherelan
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"os"
+	"strings"
 
 	"github.com/ipfs/go-log/v2"
 	"golang.zx2c4.com/wireguard/tun"
@@ -74,15 +76,14 @@ type SocketProtector interface {
 	ProtectSocket(fd int32) bool
 }
 
-// StartServerWithProtector starts the server, registering a socket protector
-// so that libp2p and other sockets bypass the VPN. The protector reference is held by
-// the Application's netstate manager for the lifetime of the run; calling
-// StopServer drops it.
+// StartServer starts the server with the comma-separated DNS server IPs of
+// Android's physical network. Pass an empty string when the list is unavailable.
+// The socket protector lets libp2p sockets bypass the VPN and is held until StopServer.
 //
 // When VPN gateway client mode is enabled in the saved config, the host app
 // MUST pass a non-nil protector here, otherwise libp2p traffic would loop
 // through the TUN once the host's VpnService.Builder adds 0.0.0.0/0 routes.
-func StartServer(tunFD int32, protector SocketProtector) (err error) {
+func StartServer(tunFD int32, protector SocketProtector, dnsServers string) (err error) {
 	defer func() {
 		recovered := recover()
 		if recovered != nil {
@@ -93,6 +94,7 @@ func StartServer(tunFD int32, protector SocketProtector) (err error) {
 	globalApp = awl.New()
 	globalApp.SetupLoggerAndConfig(appType)
 	globalApp.NetManager = netstate.NewAndroidManager(protectorToFunc(protector))
+	globalApp.InitialAndroidSystemDNS = parseSystemDNS(dnsServers)
 	logger.Infof("Starting server: TUN fd %d, socket protector: %v, VPN gateway client: %v",
 		tunFD, protector != nil, gatewayClientEnabled())
 
@@ -269,4 +271,23 @@ func NotifyNetworkChanged() {
 	if globalApp != nil && globalApp.P2p != nil {
 		globalApp.P2p.NotifyNetworkChanged()
 	}
+}
+
+// SetSystemDNS reports the comma-separated DNS server IPs of Android's physical
+// network. Pass an empty string when the list is unavailable.
+func SetSystemDNS(dnsServers string) {
+	if globalApp != nil && globalApp.Dns != nil {
+		globalApp.Dns.SetAndroidSystemDNS(parseSystemDNS(dnsServers))
+	}
+}
+
+func parseSystemDNS(servers string) []netip.Addr {
+	var result []netip.Addr
+	for server := range strings.SplitSeq(servers, ",") {
+		ip, err := netip.ParseAddr(strings.TrimSpace(server))
+		if err == nil {
+			result = append(result, ip)
+		}
+	}
+	return result
 }

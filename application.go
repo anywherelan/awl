@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -103,6 +104,9 @@ type Application struct {
 	VPNGateway *service.VPNGateway
 	Dns        *DNSService
 
+	// InitialAndroidSystemDNS seeds the resolver before Init starts reading the TUN.
+	InitialAndroidSystemDNS []netip.Addr
+
 	// NetManager owns the OS-level network state behind VPN gateway mode:
 	// socket marking plus the runtime client routes / server NAT. Callers may
 	// set it before Init to inject a non-default implementation —
@@ -188,6 +192,9 @@ func (a *Application) Init(ctx context.Context, tunDevice tun.Device) error {
 	}
 
 	a.Dns = NewDNSService(a.Conf, a.Eventbus, a.ctx, a.logger)
+	if a.Conf.AppType() == config.AppTypeAwlAndroid {
+		a.Dns.SetAndroidSystemDNS(a.InitialAndroidSystemDNS)
+	}
 	var systemDNSIP netip.Addr
 	if a.Conf.VPNConfig.DisableVPNInterface {
 		a.logger.Info("VPN interface is disabled from config")
@@ -313,7 +320,6 @@ func (a *Application) setupDNS() netip.Addr {
 	if runtime.GOOS == "android" {
 		// VpnService registers this address via addDnsServer before Init.
 		// The unprotected upstream socket follows the VPN in gateway client mode.
-		// TODO(android awldns): use Android's system DNS servers for LAN names.
 		a.Dns.mu.Lock()
 		a.Dns.isAwlDNSSetAsSystem = true
 		a.Dns.mu.Unlock()
@@ -590,13 +596,10 @@ type DNSService struct {
 	dnsResolver         *awldns.Resolver
 	configuredUpstream  string
 	upstreamDNS         string
+	androidSystemDNS    []netip.Addr
 	isAwlDNSSetAsSystem bool
-	// forceUpstream forces the awl resolver to capture all queries
-	// (MatchDomains=nil) and forward them to the configured public upstream so
-	// DNS traverses the tunnel instead of leaking to the system resolver. Set
-	// in VPN gateway client mode. Desktop only: the Android resolver has
-	// no split-DNS choice to make (it already captures all device DNS), so it
-	// leaves this at zero and ForceUpstreamDNS is a no-op there.
+	// forceUpstream selects the configured upstream in gateway mode. On desktop
+	// it also enables full DNS capture.
 	forceUpstream bool
 }
 
@@ -655,6 +658,11 @@ func (a *DNSService) startDNS(udpConn net.PacketConn, tcpListener net.Listener, 
 	a.dnsResolver = resolver
 	a.configuredUpstream = a.checkDNSUpstream(bindAddr, queryAddr)
 	a.upstreamDNS = a.configuredUpstream
+	if a.conf.AppType() == config.AppTypeAwlAndroid {
+		a.conf.RLock()
+		a.forceUpstream = a.conf.VPNGateway.ClientEnabled
+		a.conf.RUnlock()
+	}
 	a.refreshDNSConfigLocked()
 
 	awlevent.WrapSubscriptionToCallback(a.ctx, func(_ interface{}) {
@@ -812,24 +820,25 @@ func chooseDNSPolicy(forceUpstream, supportsSplitDNS bool, base []netip.Addr, up
 	return nil, upstreamCfg
 }
 
-// ForceUpstreamDNS toggles full-capture mode where the awl resolver intercepts
-// all DNS (not just .awl) and forwards it to the configured public upstream, so
-// queries traverse the tunnel and do not leak. Driven by the VPN gateway client
-// apply/teardown. No-op (returns nil) when DNS was never set up as the system
-// resolver (DNS disabled, or Android where the OS DNS takeover does not apply).
-// Idempotent.
+// ForceUpstreamDNS selects the configured upstream for gateway traffic. On
+// desktop it also updates the system DNS settings to route all queries to awl.
 func (a *DNSService) ForceUpstreamDNS(enabled bool) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	if a.dnsOsConfigurator == nil || !a.isAwlDNSSetAsSystem {
+	if a.dnsResolver == nil || a.forceUpstream == enabled {
 		return nil
 	}
-	if a.forceUpstream == enabled {
+	android := a.conf.AppType() == config.AppTypeAwlAndroid
+	if !android && (a.dnsOsConfigurator == nil || !a.isAwlDNSSetAsSystem) {
 		return nil
 	}
 	a.forceUpstream = enabled
-	a.applyOSDNSConfigLocked()
+	if android {
+		a.refreshDNSConfigLocked()
+	} else {
+		a.applyOSDNSConfigLocked()
+	}
 	return nil
 }
 
@@ -850,10 +859,42 @@ func (a *DNSService) SetPrivateDNSStrict(strict bool) {
 	}
 }
 
+// SetAndroidSystemDNS stores the DNS servers of Android's physical network.
+func (a *DNSService) SetAndroidSystemDNS(servers []netip.Addr) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	a.androidSystemDNS = slices.Clone(servers)
+	if a.dnsResolver != nil {
+		a.refreshDNSConfigLocked()
+	}
+}
+
+func (a *DNSService) androidUpstreamLocked() string {
+	if a.forceUpstream {
+		return a.configuredUpstream
+	}
+	local := a.dnsResolver.DNSAddress()
+	for _, ip := range a.androidSystemDNS {
+		ip = ip.Unmap()
+		if !ip.Is4() || !ip.IsGlobalUnicast() {
+			continue
+		}
+		addr := netip.AddrPortFrom(ip, dnsPort).String()
+		if addr != local {
+			return addr
+		}
+	}
+	return a.configuredUpstream
+}
+
 func (a *DNSService) refreshDNSConfigLocked() {
 	if a.dnsResolver == nil {
 		a.logger.DPanicf("called refreshDNSConfig with nil resolver %v", a.dnsResolver)
 		return
+	}
+	if a.conf.AppType() == config.AppTypeAwlAndroid {
+		a.upstreamDNS = a.androidUpstreamLocked()
 	}
 	dnsNamesMapping := a.conf.DNSNamesMapping()
 	dnsNamesMappingV6 := a.conf.DNSNamesMappingV6()

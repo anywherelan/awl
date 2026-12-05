@@ -20,9 +20,8 @@ import (
 // prevent DNS leaks in client mode. Implemented by awl.DNSService; injected to
 // avoid a service -> awl import cycle. May be nil.
 type DNSReconfigurer interface {
-	// ForceUpstreamDNS toggles full-capture mode where all DNS is routed
-	// through the tunnel to a public upstream. Idempotent; a no-op when DNS is
-	// not active as the system resolver.
+	// ForceUpstreamDNS selects the configured upstream in gateway mode and
+	// restores the normal DNS policy when the client is disabled.
 	ForceUpstreamDNS(enabled bool) error
 }
 
@@ -191,6 +190,9 @@ func (g *VPNGateway) checkGatewayAllowed(gatewayPeerID peer.ID) error {
 
 // bindClient is EnableClient without the permission check.
 func (g *VPNGateway) bindClient(gatewayPeerID peer.ID) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
 	if g.tunnel == nil {
 		return fmt.Errorf("VPN interface is disabled, cannot enable gateway")
 	}
@@ -239,8 +241,7 @@ func (g *VPNGateway) peerLabel(peerID string) string {
 func (g *VPNGateway) DisableClient() {
 	prevPeerID := g.clientGatewayPeerID()
 	if g.tunnel != nil {
-		g.teardownClient()
-		g.tunnel.ClearVPNGatewayPeer()
+		g.teardownClient(true)
 	} else {
 		g.conf.Lock()
 		g.conf.VPNGateway.ClientEnabled = false
@@ -356,7 +357,7 @@ func (g *VPNGateway) setupClientAtStartup(gatewayPeerIDStr string) error {
 // persisted config — the daemon should resume gateway mode on next start with
 // the same gateway peer.
 func (g *VPNGateway) TeardownAtShutdown() {
-	g.teardownClient()
+	g.teardownClient(false)
 	g.teardownServer()
 }
 
@@ -430,12 +431,9 @@ func (g *VPNGateway) teardownServer() {
 // applyClient installs the policy-routing rules + TUN default route. The
 // Tunnel must already be bound to the gateway peer (Tunnel.SetVPNGatewayPeer)
 // before calling this — applyClient reads the gateway peer ID from the config
-// only to check that it is set and valid. Idempotent: if routes are already
-// installed they are reused.
+// only to check that it is set and valid. The caller holds g.mu. If routes are
+// already installed, they are reused.
 func (g *VPNGateway) applyClient() error {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-
 	if err := VPNGatewayClientSupported(); err != nil {
 		return err
 	}
@@ -468,8 +466,8 @@ func (g *VPNGateway) applyClient() error {
 	// Route all DNS through the tunnel to prevent leaks. Done after routes are
 	// up so a route failure never leaves DNS pointed at a public resolver with
 	// no tunnel. A DNS failure is a leak (degradation), not loss of
-	// connectivity, so we log it but do not fail EnableClient. No-op when DNS
-	// is not active (disabled, or Android — handled by the host's VpnService).
+	// connectivity, so we log it but do not fail EnableClient. On Android this
+	// selects the configured upstream before VpnService replaces the TUN.
 	if g.dns != nil {
 		if err := g.dns.ForceUpstreamDNS(true); err != nil {
 			g.logger.Errorf("force upstream DNS on gateway client enable (continuing, DNS may leak): %v", err)
@@ -479,25 +477,27 @@ func (g *VPNGateway) applyClient() error {
 	return nil
 }
 
-// teardownClient removes the gateway routes. Idempotent. Does NOT touch
-// Tunnel's gateway peer pointer / config — callers must clear those
-// separately (Tunnel.ClearVPNGatewayPeer).
-func (g *VPNGateway) teardownClient() {
+// teardownClient removes the gateway routes. When disabling the client at
+// runtime, it clears the gateway peer before restoring network DNS.
+func (g *VPNGateway) teardownClient(clearPeer bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	// The active check keeps teardown symmetric with applyClient: when no
-	// routes were installed, DNS was never forced upstream either, so don't
-	// touch it.
-	if !g.netManager.ClientRoutesActive() {
+	routesActive := g.netManager.ClientRoutesActive()
+	if routesActive {
+		if err := g.netManager.DisableClientRoutes(); err != nil {
+			g.logger.Errorf("teardown gateway routes: %v", err)
+		}
+	}
+	if clearPeer {
+		g.tunnel.ClearVPNGatewayPeer()
+	} else if !routesActive || g.conf.AppType() == config.AppTypeAwlAndroid {
+		// On Android the resolver and VPN interface close during shutdown.
 		return
 	}
-	if err := g.netManager.DisableClientRoutes(); err != nil {
-		g.logger.Errorf("teardown gateway routes: %v", err)
-	}
 
-	// Restore normal DNS (split-DNS / system resolver). No-op when DNS is not
-	// active as the system resolver.
+	// Android may still have the old default route. After the peer is cleared,
+	// packets sent to a network DNS server through that route are dropped.
 	if g.dns != nil {
 		if err := g.dns.ForceUpstreamDNS(false); err != nil {
 			g.logger.Errorf("restore DNS on gateway client teardown: %v", err)

@@ -752,6 +752,35 @@ func TestGatewayAPIRuntimeToggle(t *testing.T) {
 	client.app.Conf.RUnlock()
 }
 
+type gatewayDNSHook func(enabled bool)
+
+func (hook gatewayDNSHook) ForceUpstreamDNS(enabled bool) error {
+	hook(enabled)
+	return nil
+}
+
+func TestGatewayUnbindsPeerBeforeRestoringDNS(t *testing.T) {
+	skipIfVPNGatewayUnsupported(t)
+	ts := NewTestSuite(t)
+	client, exitNode, _ := setupGatewayPeers(ts)
+	app := client.app
+	restored := false
+	dns := gatewayDNSHook(func(enabled bool) {
+		if !enabled {
+			app.Conf.RLock()
+			gatewayConfig := app.Conf.VPNGateway
+			app.Conf.RUnlock()
+			ts.False(gatewayConfig.ClientEnabled)
+			ts.Empty(gatewayConfig.GatewayPeerID)
+			restored = true
+		}
+	})
+	gateway := service.NewVPNGateway(app.Conf, app.Tunnel, app.vpnDevice, app.P2p, app.NetManager, dns)
+	ts.NoError(gateway.EnableClient(exitNode.app.P2p.PeerID()))
+	gateway.DisableClient()
+	ts.True(restored)
+}
+
 // TestGatewayAPIExitNodeMode verifies that the /gateway/exit_node endpoint
 // applies and tears down the server-side state at runtime, persisting the
 // flag and propagating it to peers via the next status exchange.
