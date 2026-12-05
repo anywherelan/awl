@@ -47,7 +47,7 @@ func printStatus(api *apiclient.Client, w io.Writer) error {
 	}
 
 	rows = append(rows,
-		[]string{"DNS", formatServiceStatus(stats.IsAwlDNSSetAsSystem, stats.AwlDNSAddress)},
+		[]string{"DNS", formatServiceStatus(stats.AwlDNSAddress != "", stats.AwlDNSAddress)},
 		[]string{"Reachability", strings.ToLower(stats.Reachability)},
 		[]string{"Uptime", formatUptime(stats.Uptime)},
 		[]string{"Server version", stats.ServerVersion},
@@ -91,7 +91,7 @@ func formatConnected(connected bool) string {
 }
 
 // formatServiceStatus renders an enabled/disabled service and, when enabled,
-// appends its listen address in parentheses, e.g. "working (127.0.0.66:53)".
+// appends its listen address in parentheses, e.g. "working (10.95.255.254:53)".
 // The address is omitted while the service is off.
 func formatServiceStatus(enabled bool, addr string) string {
 	if !enabled {

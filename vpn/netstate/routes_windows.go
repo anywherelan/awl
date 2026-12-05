@@ -256,8 +256,8 @@ func setupClientFence(state *routeState) error {
 //     still route into the TUN.
 //   - permit tunnel egress (IP_LOCAL_INTERFACE == TUN): everything the /1
 //     routes captured, for all applications.
-//   - permit local destinations: loopback (the awl DNS resolver lives on
-//     127.0.0.66), the private/CGNAT/link-local set (parity with Linux, where
+//   - permit local destinations: loopback (including the legacy awl DNS
+//     listener), the private/CGNAT/link-local set (parity with Linux, where
 //     on-link LAN routes legitimately beat the /1 capture — this also covers
 //     DHCP renewals), multicast and broadcast (mDNS/SSDP/DHCP DISCOVER).
 //     Multiple conditions on one field OR together.

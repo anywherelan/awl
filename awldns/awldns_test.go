@@ -1,7 +1,6 @@
 package awldns
 
 import (
-	"fmt"
 	"net"
 	"net/netip"
 	"strings"
@@ -127,14 +126,16 @@ func TestResolverFromListeners(t *testing.T) {
 	// The reported address is decoupled from the listeners — on Android it is
 	// the in-tunnel DNS IP, while the listeners live inside netstack.
 	const dnsAddress = "10.66.255.254:53"
-	resolver := NewResolverFromListeners(udpConn, tcpListener, dnsAddress)
-	defer resolver.Close()
+	resolver, err := NewResolverFromListeners(udpConn, tcpListener, dnsAddress)
+	a.NoError(err)
+	t.Cleanup(func() {
+		if resolver.DNSAddress() != "" {
+			resolver.Close()
+		}
+	})
 
 	resolver.ReceiveConfiguration("", testNames, nil)
-
-	// DNSAddress reports the passed address once both servers are serving.
-	a.Eventually(func() bool { return resolver.DNSAddress() == dnsAddress },
-		5*time.Second, 10*time.Millisecond)
+	a.Equal(dnsAddress, resolver.DNSAddress())
 
 	for network, addr := range map[string]string{
 		"udp": udpConn.LocalAddr().String(),
@@ -154,13 +155,12 @@ func TestResolverFromListeners(t *testing.T) {
 // free local port and returns its address once it serves.
 func newTestResolver(t *testing.T) string {
 	t.Helper()
-	addr := fmt.Sprintf("127.0.0.1:%d", findFreePort())
-	resolver := NewResolver(addr)
+	udpConn, tcpListener := listenOnFreePort(t)
+	addr := tcpListener.Addr().String()
+	resolver, err := NewResolverFromListeners(udpConn, tcpListener, addr)
+	require.NoError(t, err)
 	t.Cleanup(resolver.Close)
 	resolver.ReceiveConfiguration("", testNames, testNamesV6)
-
-	require.Eventually(t, func() bool { return resolver.DNSAddress() != "" },
-		5*time.Second, 10*time.Millisecond)
 	return addr
 }
 
@@ -182,7 +182,8 @@ func reverseName(t *testing.T, addr string) string {
 	return name
 }
 
-func findFreePort() int {
+func listenOnFreePort(t *testing.T) (net.PacketConn, net.Listener) {
+	t.Helper()
 	const maxAttempts = 50
 	var lastErr error
 	for i := 0; i < maxAttempts; i++ {
@@ -191,22 +192,19 @@ func findFreePort() int {
 			lastErr = err
 			continue
 		}
-		port := l.Addr().(*net.TCPAddr).Port
 
 		// The DNS resolver listens on both TCP and UDP on this port, so it must be
 		// free for both. A TCP-free port is not guaranteed to be UDP-free, and on
 		// Windows the chosen port may fall inside an OS-excluded range (Hyper-V/WSL
-		// reservations), which fails the UDP bind with WSAEACCES. Release the port
-		// and try another instead of giving up.
+		// reservations), which fails the UDP bind with WSAEACCES.
 		u, err := net.ListenPacket("udp", l.Addr().String())
 		if err != nil {
 			_ = l.Close()
 			lastErr = err
 			continue
 		}
-		_ = u.Close()
-		_ = l.Close()
-		return port
+		return u, l
 	}
-	panic(fmt.Sprintf("failed to find a free tcp+udp port after %d attempts: %v", maxAttempts, lastErr))
+	t.Fatalf("failed to find a free tcp+udp port after %d attempts: %v", maxAttempts, lastErr)
+	return nil, nil
 }

@@ -105,7 +105,7 @@ func (d *Device) LocalIP6() netip.Addr {
 
 // WriteRawPacket writes a single ready-made IP packet (raw bytes, not a
 // *Packet) to the TUN device, framing it with the internal TUN header offset.
-// The slice is not retained. Used by the DNS bridge to inject netstack-emitted packets.
+// The slice is not retained. Used to inject packets emitted by the netstack.
 func (d *Device) WriteRawPacket(packet []byte) error {
 	if len(packet) > MaxPacketBodySize {
 		return fmt.Errorf("packet exceeds max body size: %d > %d", len(packet), MaxPacketBodySize)

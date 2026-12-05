@@ -160,7 +160,7 @@ func (ts *TestSuite) newTestPeerWithSOCKS5(disableLogging bool, listenAddrs []mu
 }
 
 func (ts *TestSuite) newTestPeerWithConfig(disableLogging bool, listenAddrs []multiaddr.Multiaddr, extraLibp2pOpts []libp2p.Option, configModifier ConfigModifier, appModifier AppModifier) TestPeer {
-	tp, err := ts.buildTestPeer(disableLogging, listenAddrs, extraLibp2pOpts, configModifier, appModifier)
+	tp, err := ts.buildTestPeer(disableLogging, listenAddrs, extraLibp2pOpts, configModifier, appModifier, nil)
 	ts.NoError(err)
 	return tp
 }
@@ -177,10 +177,10 @@ func (ts *TestSuite) NewTestPeerExpectingInitError(configModifier ConfigModifier
 		multiaddr.StringCast("/ip4/127.0.0.1/tcp/0"),
 		multiaddr.StringCast("/ip4/127.0.0.1/udp/0/quic-v1"),
 	}
-	return ts.buildTestPeer(true, listenAddrs, nil, configModifier, appModifier)
+	return ts.buildTestPeer(true, listenAddrs, nil, configModifier, appModifier, nil)
 }
 
-func (ts *TestSuite) buildTestPeer(disableLogging bool, listenAddrs []multiaddr.Multiaddr, extraLibp2pOpts []libp2p.Option, configModifier ConfigModifier, appModifier AppModifier) (TestPeer, error) {
+func (ts *TestSuite) buildTestPeer(disableLogging bool, listenAddrs []multiaddr.Multiaddr, extraLibp2pOpts []libp2p.Option, configModifier ConfigModifier, appModifier AppModifier, testTUN *TestTUN) (TestPeer, error) {
 	tempDir := ts.t.TempDir()
 	ts.t.Setenv(config.AppDataDirEnvKey, tempDir)
 	tempConf := config.NewConfig(config.AppTypeAwl, eventbus.NewBus())
@@ -235,7 +235,9 @@ func (ts *TestSuite) buildTestPeer(disableLogging bool, listenAddrs []multiaddr.
 		appModifier(app)
 	}
 
-	testTUN := NewTestTUN()
+	if testTUN == nil {
+		testTUN = NewTestTUN()
+	}
 	initErr := app.Init(context.Background(), testTUN.TUN())
 
 	tp := TestPeer{

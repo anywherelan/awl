@@ -68,7 +68,7 @@ You can also browse profiles directly in the Pyroscope UI at http://localhost:40
 | `awl_vpn_packets_received_total` | Counter | Packets received from tunnel streams |
 | `awl_vpn_bytes_sent_total` | Counter | Bytes sent via tunnel |
 | `awl_vpn_bytes_received_total` | Counter | Bytes received from tunnel |
-| `awl_vpn_packets_dropped_total` | CounterVec | Dropped packets, labels: `reason`. On the way to peers: `peer_offline`, `stream_error`, `unknown_address` (no peer has the address), `gateway_client_disabled` (a packet to the internet with the gateway client off, for example from an app bound to every interface), `outbound_channel_full`, `gateway_channel_full`. From peers: `inbound_channel_full`, `parse_error`, `ipv6_disabled`, `gateway_server_disabled`, `gateway_not_allowed`, `gateway_return_from_non_gateway` |
+| `awl_vpn_packets_dropped_total` | CounterVec | Dropped packets, labels: `reason`. On the way to peers: `peer_offline`, `stream_error`, `unknown_address` (no peer has the address), `gateway_client_disabled` (a packet to the internet with the gateway client off, for example from an app bound to every interface), `outbound_channel_full`, `gateway_channel_full`. From peers: `inbound_channel_full`, `parse_error`, `ipv6_disabled`, `gateway_server_disabled`, `gateway_not_allowed`, `gateway_forward_to_netstack`, `gateway_return_from_non_gateway` |
 | `awl_vpn_tun_read_errors_total` | Counter | TUN read errors |
 | `awl_vpn_tun_write_errors_total` | Counter | TUN write errors |
 | `awl_vpn_stream_open_errors_total` | Counter | Tunnel stream open errors |
@@ -106,8 +106,14 @@ You can also browse profiles directly in the Pyroscope UI at http://localhost:40
 | `awl_dns_queries_total` | CounterVec | Queries, labels: `handler={awl,awl_ptr,proxy}`: `.awl` names, reverse lookups answered from the names of peers, queries forwarded upstream |
 | `awl_dns_query_errors_total` | Counter | Upstream DNS failures |
 | `awl_dns_query_duration_seconds` | HistogramVec | Query duration, labels: `handler` |
-| `awl_dns_intercept_packets_total` | Counter | DNS packets taken from the tunnel into the netstack bridge (Android) |
-| `awl_dns_intercept_dropped_total` | CounterVec | Intercepted DNS packets dropped, labels: `reason={netstack_write,tun_write}` |
+
+### Netstack Metrics (`awl_netstack_*`)
+
+| Metric | Type | Description |
+|---|---|---|
+| `awl_netstack_packets_received_total` | Counter | Packets read from TUN and addressed to the local netstack |
+| `awl_netstack_packets_sent_total` | Counter | Packets from the local netstack successfully written to TUN |
+| `awl_netstack_packets_dropped_total` | CounterVec | Drops by `reason={foreign_src,netstack_write,tun_write}` |
 
 ### API Metrics (`awl_api_*`)
 
