@@ -19,12 +19,14 @@ import (
 
 	tsdns "github.com/anywherelan/ts-dns/net/dns"
 	tseventbus "github.com/anywherelan/ts-dns/util/eventbus"
+	"github.com/ipfs/go-log/v2"
 	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	libp2pProtocol "github.com/libp2p/go-libp2p/core/protocol"
+	"github.com/libp2p/go-libp2p/p2p/host/eventbus"
 	rcmgr "github.com/libp2p/go-libp2p/p2p/host/resource-manager"
 	"github.com/miekg/dns"
 	"github.com/multiformats/go-multiaddr"
@@ -40,6 +42,7 @@ import (
 	"github.com/anywherelan/awl/protocol"
 	"github.com/anywherelan/awl/service"
 	"github.com/anywherelan/awl/vpn"
+	"github.com/anywherelan/awl/vpn/netstack"
 )
 
 func TestMakeFriends(t *testing.T) {
@@ -3002,6 +3005,88 @@ func TestDNSHostListener(t *testing.T) {
 		ts.Len(response.Answer, 1)
 		ts.Equal(config.AdminHttpServerIP, response.Answer[0].(*dns.A).A.String())
 	}
+}
+
+func TestDNSPrivateDNSStrict(t *testing.T) {
+	conf := config.NewConfigReadOnly(config.AppTypeAwlAndroid)
+	stack, err := netstack.New(netip.MustParseAddr("10.66.255.254"), conf.VPNConfig.MTU, func([]byte) error { return nil })
+	require.NoError(t, err)
+	t.Cleanup(stack.Close)
+	service := NewDNSService(conf, eventbus.NewBus(), t.Context(), log.Logger("awl/test/dns"))
+	t.Cleanup(service.Close)
+
+	service.SetPrivateDNSStrict(true)
+	require.False(t, service.IsAwlDNSSetAsSystem())
+	service.SetPrivateDNSStrict(false)
+	require.False(t, service.IsAwlDNSSetAsSystem())
+
+	require.NoError(t, service.startNetstackDNS(stack))
+	service.SetPrivateDNSStrict(false)
+	require.True(t, service.IsAwlDNSSetAsSystem())
+	addr := service.AwlDNSAddress()
+	require.NotEmpty(t, addr)
+
+	service.SetPrivateDNSStrict(true)
+	require.False(t, service.IsAwlDNSSetAsSystem())
+	require.Equal(t, addr, service.AwlDNSAddress())
+
+	service.SetPrivateDNSStrict(false)
+	require.True(t, service.IsAwlDNSSetAsSystem())
+}
+
+func TestAndroidDNSUpstream(t *testing.T) {
+	const localIP = "10.66.255.254"
+	const configuredUpstream = "192.0.2.53:5353"
+	startDNS := func(t *testing.T, gatewayEnabled bool) *DNSService {
+		t.Helper()
+		conf := config.NewConfigReadOnly(config.AppTypeAwlAndroid)
+		conf.DNS.UpstreamDNSAddress = configuredUpstream
+		conf.VPNGateway.ClientEnabled = gatewayEnabled
+		stack, err := netstack.New(netip.MustParseAddr(localIP), conf.VPNConfig.MTU, func([]byte) error { return nil })
+		require.NoError(t, err)
+		t.Cleanup(stack.Close)
+		dnsService := NewDNSService(conf, eventbus.NewBus(), t.Context(), log.Logger("awl/test/dns"))
+		t.Cleanup(dnsService.Close)
+		dnsService.SetAndroidSystemDNS([]netip.Addr{
+			netip.MustParseAddr("fd00::53"),
+			netip.IPv4Unspecified(),
+			netip.MustParseAddr("127.0.0.1"),
+			netip.MustParseAddr(localIP),
+			netip.MustParseAddr("192.168.1.1"),
+			netip.MustParseAddr("192.168.1.2"),
+		})
+		require.Empty(t, dnsService.AwlDNSAddress())
+		require.NoError(t, dnsService.startNetstackDNS(stack))
+		return dnsService
+	}
+
+	t.Run("NetworkChanges", func(t *testing.T) {
+		dnsService := startDNS(t, false)
+		require.Equal(t, "192.168.1.1:53", dnsService.upstreamDNS)
+
+		dnsService.SetAndroidSystemDNS([]netip.Addr{netip.MustParseAddr("192.168.2.1")})
+		require.Equal(t, "192.168.2.1:53", dnsService.upstreamDNS)
+		dnsService.SetAndroidSystemDNS([]netip.Addr{netip.MustParseAddr("fd00::53")})
+		require.Equal(t, configuredUpstream, dnsService.upstreamDNS)
+		dnsService.SetAndroidSystemDNS([]netip.Addr{netip.MustParseAddr("192.168.3.1")})
+		require.Equal(t, "192.168.3.1:53", dnsService.upstreamDNS)
+		dnsService.SetAndroidSystemDNS(nil)
+		require.Equal(t, configuredUpstream, dnsService.upstreamDNS)
+		require.Equal(t, localIP+":53", dnsService.AwlDNSAddress())
+	})
+
+	t.Run("GatewayChanges", func(t *testing.T) {
+		dnsService := startDNS(t, true)
+		require.Equal(t, configuredUpstream, dnsService.upstreamDNS)
+		dnsService.SetAndroidSystemDNS([]netip.Addr{netip.MustParseAddr("192.168.2.1")})
+		require.Equal(t, configuredUpstream, dnsService.upstreamDNS)
+
+		require.NoError(t, dnsService.ForceUpstreamDNS(false))
+		require.Equal(t, "192.168.2.1:53", dnsService.upstreamDNS)
+
+		require.NoError(t, dnsService.ForceUpstreamDNS(true))
+		require.Equal(t, configuredUpstream, dnsService.upstreamDNS)
+	})
 }
 
 func freeDNSHostPort(t *testing.T) uint16 {
