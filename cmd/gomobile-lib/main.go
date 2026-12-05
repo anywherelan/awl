@@ -254,3 +254,11 @@ func DnsServerIP() string {
 	}
 	return ip.String()
 }
+
+// SetPrivateDNSStrict reports whether Android is using a Private DNS hostname.
+// Call after starting the server or replacing the VPN interface.
+func SetPrivateDNSStrict(strict bool) {
+	if globalApp != nil && globalApp.Dns != nil {
+		globalApp.Dns.SetPrivateDNSStrict(strict)
+	}
+}

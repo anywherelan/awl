@@ -833,6 +833,23 @@ func (a *DNSService) ForceUpstreamDNS(enabled bool) error {
 	return nil
 }
 
+// SetPrivateDNSStrict updates the system DNS status after Android installs its VPN interface.
+func (a *DNSService) SetPrivateDNSStrict(strict bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	enabled := a.dnsResolver != nil && !strict
+	if a.isAwlDNSSetAsSystem == enabled {
+		return
+	}
+	a.isAwlDNSSetAsSystem = enabled
+	if strict {
+		a.logger.Info("Android Private DNS is set to a hostname, awl DNS is off and .awl names do not resolve")
+	} else {
+		a.logger.Info("Android Private DNS is no longer in strict mode. awl DNS handles .awl names again")
+	}
+}
+
 func (a *DNSService) refreshDNSConfigLocked() {
 	if a.dnsResolver == nil {
 		a.logger.DPanicf("called refreshDNSConfig with nil resolver %v", a.dnsResolver)
