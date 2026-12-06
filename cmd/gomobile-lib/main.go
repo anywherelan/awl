@@ -40,6 +40,25 @@ func Setup(dataDir string) {
 	_ = os.Setenv(config.AppDataDirEnvKey, dataDir)
 }
 
+// Log writes a message to the running backend at level debug, info, warn or error.
+func Log(level, message string) {
+	if globalApp == nil {
+		return
+	}
+	switch level {
+	case "debug":
+		logger.Debug(message)
+	case "info":
+		logger.Info(message)
+	case "warn":
+		logger.Warn(message)
+	case "error":
+		logger.Error(message)
+	default:
+		logger.Warnf("Unknown log level %q: %s", level, message)
+	}
+}
+
 // GetConfig returns the config as JSON. While the server runs, it is the
 // running app's config: the file on disk is written asynchronously and may
 // still hold the previous state when the host reads the VPN gateway mode

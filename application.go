@@ -590,14 +590,15 @@ type DNSService struct {
 	ctx      context.Context
 	logger   *log.ZapEventLogger
 
-	mu                  sync.Mutex
-	systemDNSIP         netip.Addr
-	dnsOsConfigurator   dns.OSConfigurator
-	dnsResolver         *awldns.Resolver
-	configuredUpstream  string
-	upstreamDNS         string
-	androidSystemDNS    []netip.Addr
-	isAwlDNSSetAsSystem bool
+	mu                    sync.Mutex
+	systemDNSIP           netip.Addr
+	dnsOsConfigurator     dns.OSConfigurator
+	dnsResolver           *awldns.Resolver
+	configuredUpstream    string
+	upstreamDNS           string
+	androidSystemDNS      []netip.Addr
+	androidUpstreamReason string
+	isAwlDNSSetAsSystem   bool
 	// forceUpstream selects the configured upstream in gateway mode. On desktop
 	// it also enables full DNS capture.
 	forceUpstream bool
@@ -870,9 +871,9 @@ func (a *DNSService) SetAndroidSystemDNS(servers []netip.Addr) {
 	}
 }
 
-func (a *DNSService) androidUpstreamLocked() string {
+func (a *DNSService) androidUpstreamLocked() (address, reason string) {
 	if a.forceUpstream {
-		return a.configuredUpstream
+		return a.configuredUpstream, "gateway enabled"
 	}
 	local := a.dnsResolver.DNSAddress()
 	for _, ip := range a.androidSystemDNS {
@@ -882,10 +883,10 @@ func (a *DNSService) androidUpstreamLocked() string {
 		}
 		addr := netip.AddrPortFrom(ip, dnsPort).String()
 		if addr != local {
-			return addr
+			return addr, "physical network DNS"
 		}
 	}
-	return a.configuredUpstream
+	return a.configuredUpstream, "no suitable IPv4 network DNS"
 }
 
 func (a *DNSService) refreshDNSConfigLocked() {
@@ -894,7 +895,11 @@ func (a *DNSService) refreshDNSConfigLocked() {
 		return
 	}
 	if a.conf.AppType() == config.AppTypeAwlAndroid {
-		a.upstreamDNS = a.androidUpstreamLocked()
+		upstream, reason := a.androidUpstreamLocked()
+		if upstream != a.upstreamDNS || reason != a.androidUpstreamReason {
+			a.logger.Infof("Android DNS upstream %s (%s)", upstream, reason)
+			a.upstreamDNS, a.androidUpstreamReason = upstream, reason
+		}
 	}
 	dnsNamesMapping := a.conf.DNSNamesMapping()
 	dnsNamesMappingV6 := a.conf.DNSNamesMappingV6()
