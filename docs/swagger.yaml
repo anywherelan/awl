@@ -34,6 +34,9 @@ definitions:
           VPN gateway client mode so DNS traverses the tunnel and does not leak.
           On Android the host reads this value to configure VpnService DNS.
         type: string
+      useHostListener:
+        description: bind ListenAddress using host sockets
+        type: boolean
     type: object
   config.HttpBasicAuthConfig:
     properties:
@@ -601,6 +604,13 @@ definitions:
     type: object
   entity.PeerInfo:
     properties:
+      AwlDNSInactiveReason:
+        description: Known reason awl DNS is inactive. Omitted when no reason is reported.
+        enum:
+          - disabled
+          - setup_failed
+          - private_dns
+        type: string
       awlDNSAddress:
         type: string
       connectedBootstrapPeers:

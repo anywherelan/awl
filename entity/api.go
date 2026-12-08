@@ -126,9 +126,11 @@ type (
 		Reachability            string `enums:"Unknown,Public,Private"`
 		AwlDNSAddress           string
 		IsAwlDNSSetAsSystem     bool
-		VPN                     VPNInfo
-		SOCKS5                  SOCKS5Info
-		VPNGateway              VPNGatewayInfo
+		// Known reason awl DNS is inactive. Omitted when no reason is reported.
+		AwlDNSInactiveReason string `json:"AwlDNSInactiveReason,omitempty" enums:"disabled,setup_failed,private_dns"`
+		VPN                  VPNInfo
+		SOCKS5               SOCKS5Info
+		VPNGateway           VPNGatewayInfo
 	}
 
 	VPNInfo struct {

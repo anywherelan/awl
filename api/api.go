@@ -29,8 +29,7 @@ import (
 )
 
 type DNSService interface {
-	AwlDNSAddress() string
-	IsAwlDNSSetAsSystem() bool
+	DNSStatus() (address string, installed bool, inactiveReason string)
 }
 
 type Handler struct {
