@@ -28,6 +28,7 @@ func (h *Handler) GetMyPeerInfo(c echo.Context) (err error) {
 	vpnConfig := h.conf.VPNConfig
 	h.conf.RUnlock()
 
+	dnsAddress, dnsInstalled, dnsReason := h.dns.DNSStatus()
 	peerInfo := entity.PeerInfo{
 		PeerID:                  p2pNode.PeerID,
 		Name:                    p2pNode.Name,
@@ -38,8 +39,9 @@ func (h *Handler) GetMyPeerInfo(c echo.Context) (err error) {
 		TotalBootstrapPeers:     totalBootstraps,
 		ConnectedBootstrapPeers: connectedBootstraps,
 		Reachability:            h.p2p.Reachability().String(),
-		AwlDNSAddress:           h.dns.AwlDNSAddress(),
-		IsAwlDNSSetAsSystem:     h.dns.IsAwlDNSSetAsSystem(),
+		AwlDNSAddress:           dnsAddress,
+		IsAwlDNSSetAsSystem:     dnsInstalled,
+		AwlDNSInactiveReason:    dnsReason,
 		VPN: entity.VPNInfo{
 			VPNInterfaceEnabled: h.tunnel != nil,
 			InterfaceName:       vpnConfig.InterfaceName,

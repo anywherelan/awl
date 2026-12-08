@@ -2996,6 +2996,9 @@ func TestDNSHostListener(t *testing.T) {
 	})
 	ts.Nil(peer.app.NetstackDNSServerIP())
 	ts.Equal(bindAddr, peer.app.Dns.AwlDNSAddress())
+	info, err := peer.api.PeerInfo()
+	ts.NoError(err)
+	ts.Empty(info.AwlDNSInactiveReason)
 	ts.False(peer.app.Dns.IsAwlDNSSetAsSystem())
 	ts.Equal(awldns.DefaultUpstreamDNSAddress, peer.app.Dns.configuredUpstream)
 
@@ -3006,6 +3009,28 @@ func TestDNSHostListener(t *testing.T) {
 		ts.NoError(err)
 		ts.Len(response.Answer, 1)
 		ts.Equal(config.AdminHttpServerIP, response.Answer[0].(*dns.A).A.String())
+	}
+}
+
+func TestDNSInactiveReason(t *testing.T) {
+	if runtime.GOOS == "android" {
+		t.Skip("uses a host listener to exercise setup failures")
+	}
+	ts := NewTestSuite(t)
+	for _, disabled := range []bool{false, true} {
+		peer := ts.NewTestPeerWithConfig(func(c *config.Config) {
+			c.DNS.DisableDNS = disabled
+			c.DNS.UseHostListener = true
+			c.DNS.ListenAddress = "invalid"
+		})
+		peer.app.Dns.SetPrivateDNSStrict(true)
+		info, err := peer.api.PeerInfo()
+		ts.NoError(err)
+		want := "setup_failed"
+		if disabled {
+			want = "disabled"
+		}
+		ts.Equal(want, info.AwlDNSInactiveReason)
 	}
 }
 
@@ -3031,9 +3056,13 @@ func TestDNSPrivateDNSStrict(t *testing.T) {
 	service.SetPrivateDNSStrict(true)
 	require.False(t, service.IsAwlDNSSetAsSystem())
 	require.Equal(t, addr, service.AwlDNSAddress())
+	_, _, reason := service.DNSStatus()
+	require.Equal(t, "private_dns", reason)
 
 	service.SetPrivateDNSStrict(false)
 	require.True(t, service.IsAwlDNSSetAsSystem())
+	_, _, reason = service.DNSStatus()
+	require.Empty(t, reason)
 }
 
 func TestAndroidDNSUpstream(t *testing.T) {

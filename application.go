@@ -195,7 +195,11 @@ func (a *Application) Init(ctx context.Context, tunDevice tun.Device) error {
 	if a.Conf.AppType() == config.AppTypeAwlAndroid {
 		a.Dns.SetAndroidSystemDNS(a.InitialAndroidSystemDNS)
 	}
+	if a.Conf.DNS.DisableDNS {
+		a.Dns.inactiveReason = "disabled"
+	}
 	var systemDNSIP netip.Addr
+	//nolint:nestif
 	if a.Conf.VPNConfig.DisableVPNInterface {
 		a.logger.Info("VPN interface is disabled from config")
 	} else {
@@ -213,7 +217,11 @@ func (a *Application) Init(ctx context.Context, tunDevice tun.Device) error {
 
 		a.Tunnel = service.NewTunnel(a.P2p, a.vpnDevice, a.Conf, a.Eventbus)
 		if !a.Conf.DNS.DisableDNS {
-			systemDNSIP = a.setupDNS()
+			systemDNSIP, err = a.setupDNS()
+			if err != nil {
+				a.logger.Error(err)
+				a.Dns.inactiveReason = "setup_failed"
+			}
 		}
 		go a.vpnDevice.ReadTUNPackets(a.Tunnel.HandleReadPackets)
 	}
@@ -280,40 +288,35 @@ func (a *Application) Init(ctx context.Context, tunDevice tun.Device) error {
 
 // setupDNS starts the resolver before TUN reads and returns the IP to register
 // with the desktop OS, if any.
-func (a *Application) setupDNS() netip.Addr {
+func (a *Application) setupDNS() (netip.Addr, error) {
 	if runtime.GOOS != "android" && a.Conf.DNS.UseHostListener {
 		addr, err := a.Dns.startHostDNS()
 		if err != nil {
-			a.logger.Errorf("start host DNS listener: %v", err)
-			return netip.Addr{}
+			return netip.Addr{}, fmt.Errorf("start host DNS listener: %w", err)
 		}
 		if addr.Port() != dnsPort {
 			a.logger.Warnf("DNS listens on %s. System DNS requires port %d", a.Conf.DNS.ListenAddress, dnsPort)
-			return netip.Addr{}
+			return netip.Addr{}, nil
 		}
-		return addr.Addr()
+		return addr.Addr(), nil
 	}
 
 	dnsIP := a.Conf.NetstackDNSIP()
 	if dnsIP == nil {
-		a.logger.Errorf("no free IP for the DNS server in VPN subnet %s, DNS is disabled", a.Conf.VPNConfig.IPNet)
-		return netip.Addr{}
+		return netip.Addr{}, fmt.Errorf("no free IP for the DNS server in VPN subnet %s, DNS is disabled", a.Conf.VPNConfig.IPNet)
 	}
 	dnsAddr, ok := netip.AddrFromSlice(dnsIP.To4())
 	prefix := a.Conf.VPNPrefix()
 	if !ok || !prefix.Contains(dnsAddr) || dnsAddr == prefix.Addr() {
-		a.logger.Errorf("invalid DNS server IP %v for %s, DNS is disabled", dnsIP, prefix)
-		return netip.Addr{}
+		return netip.Addr{}, fmt.Errorf("invalid DNS server IP %v for %s, DNS is disabled", dnsIP, prefix)
 	}
 	stack, err := netstack.New(dnsAddr, a.Conf.VPNConfig.MTU, a.vpnDevice.WriteRawPacket)
 	if err != nil {
-		a.logger.Errorf("create DNS netstack, DNS is disabled: %v", err)
-		return netip.Addr{}
+		return netip.Addr{}, fmt.Errorf("create DNS netstack, DNS is disabled: %w", err)
 	}
 	if err := a.Dns.startNetstackDNS(stack); err != nil {
 		stack.Close()
-		a.logger.Errorf("start DNS on the netstack, DNS is disabled: %v", err)
-		return netip.Addr{}
+		return netip.Addr{}, fmt.Errorf("start DNS on the netstack, DNS is disabled: %w", err)
 	}
 	a.netstack = stack
 	a.Tunnel.SetNetstackHandler(stack.Addr(), stack)
@@ -323,9 +326,9 @@ func (a *Application) setupDNS() netip.Addr {
 		a.Dns.mu.Lock()
 		a.Dns.isAwlDNSSetAsSystem = true
 		a.Dns.mu.Unlock()
-		return netip.Addr{}
+		return netip.Addr{}, nil
 	}
-	return stack.Addr()
+	return stack.Addr(), nil
 }
 
 func (a *Application) SetupLoggerAndConfig(appType config.AppType) *log.ZapEventLogger {
@@ -599,6 +602,7 @@ type DNSService struct {
 	androidSystemDNS      []netip.Addr
 	androidUpstreamReason string
 	isAwlDNSSetAsSystem   bool
+	inactiveReason        string
 	// forceUpstream selects the configured upstream in gateway mode. On desktop
 	// it also enables full DNS capture.
 	forceUpstream bool
@@ -657,6 +661,7 @@ func (a *DNSService) startDNS(udpConn net.PacketConn, tcpListener net.Listener, 
 		return err
 	}
 	a.dnsResolver = resolver
+	a.inactiveReason = ""
 	a.configuredUpstream = a.checkDNSUpstream(bindAddr, queryAddr)
 	a.upstreamDNS = a.configuredUpstream
 	if a.conf.AppType() == config.AppTypeAwlAndroid {
@@ -848,7 +853,15 @@ func (a *DNSService) SetPrivateDNSStrict(strict bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	enabled := a.dnsResolver != nil && !strict
+	if a.dnsResolver == nil {
+		return
+	}
+	if strict {
+		a.inactiveReason = "private_dns"
+	} else {
+		a.inactiveReason = ""
+	}
+	enabled := !strict
 	if a.isAwlDNSSetAsSystem == enabled {
 		return
 	}
@@ -921,23 +934,29 @@ func (a *DNSService) Close() {
 		a.dnsResolver = nil
 	}
 	a.isAwlDNSSetAsSystem = false
+	a.inactiveReason = ""
 }
 
 // AwlDNSAddress returns the resolver address (ip:port) to display in the
 // status API/UI/CLI, empty until both resolver servers are up.
 func (a *DNSService) AwlDNSAddress() string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.dnsResolver != nil {
-		return a.dnsResolver.DNSAddress()
-	}
-	return ""
+	address, _, _ := a.DNSStatus()
+	return address
 }
 
 func (a *DNSService) IsAwlDNSSetAsSystem() bool {
+	_, installed, _ := a.DNSStatus()
+	return installed
+}
+
+// DNSStatus snapshots the related fields for peer_info under one lock.
+func (a *DNSService) DNSStatus() (address string, installed bool, inactiveReason string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.isAwlDNSSetAsSystem
+	if a.dnsResolver != nil {
+		address = a.dnsResolver.DNSAddress()
+	}
+	return address, a.isAwlDNSSetAsSystem, a.inactiveReason
 }
 
 // configMetricsAdapter implements metrics.ConfigMetrics by combining Config and AuthStatus.
