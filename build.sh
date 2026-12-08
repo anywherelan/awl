@@ -15,7 +15,8 @@ MACOS_MIN_VERSION="13.0"
 # until https://github.com/golang/go/issues/37475 is implemented
 VERSION=$(git describe --tags --always --abbrev=8 --dirty)
 
-desktop_go_tags="urfave_cli_no_template"
+validator_go_tag="validator_novalidatefn"
+desktop_go_tags="urfave_cli_no_template,$validator_go_tag"
 
 # download dependencies
 download-wintun() {
@@ -209,7 +210,7 @@ build-web() {
 build-android-lib() {
   cd "$awldir/cmd/gomobile-lib"
   # about `-checklinkname=0` https://github.com/wlynxg/anet#how-to-build-with-go-1230-or-later
-  gomobile bind -androidapi 24 -trimpath \
+  gomobile bind -tags "$validator_go_tag" -androidapi 24 -trimpath \
     -ldflags "-buildid= -linkmode=external -extldflags=-Wl,-z,max-page-size=16384 -s -w -checklinkname=0 -X github.com/anywherelan/awl/config.Version=${VERSION}" \
     -o anywherelan.aar -target=android . || { echo "gomobile bind failed"; exit 1; }
   mkdir -p "$awlflutterdir/android/app/src/main/libs"
