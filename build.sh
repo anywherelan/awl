@@ -15,6 +15,8 @@ MACOS_MIN_VERSION="13.0"
 # until https://github.com/golang/go/issues/37475 is implemented
 VERSION=$(git describe --tags --always --abbrev=8 --dirty)
 
+desktop_go_tags="urfave_cli_no_template"
+
 # download dependencies
 download-wintun() {
   echo "check dependencies"
@@ -62,7 +64,7 @@ gobuild-linux() {
   for arch in 386 amd64 arm arm64 mips mipsle; do
     archive_name="$name-linux-$arch-$VERSION.tar.gz"
     filename="$name"
-    CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -ldflags "-buildid= -s -w -X github.com/anywherelan/awl/config.Version=${VERSION}" -o "$filename"
+    CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -tags "$desktop_go_tags" -trimpath -ldflags "-buildid= -s -w -X github.com/anywherelan/awl/config.Version=${VERSION}" -o "$filename"
     tar -czf "$archive_name" "$filename"
     rm "$filename"
     mv "$archive_name" "$builddir"
@@ -75,7 +77,7 @@ gobuild-freebsd() {
   for arch in amd64 arm64; do
     archive_name="$name-freebsd-$arch-$VERSION.tar.gz"
     filename="$name"
-    CGO_ENABLED=0 GOOS=freebsd GOARCH=$arch go build -trimpath -ldflags "-buildid= -s -w -X github.com/anywherelan/awl/config.Version=${VERSION}" -o "$filename"
+    CGO_ENABLED=0 GOOS=freebsd GOARCH=$arch go build -tags "$desktop_go_tags" -trimpath -ldflags "-buildid= -s -w -X github.com/anywherelan/awl/config.Version=${VERSION}" -o "$filename"
     tar -czf "$archive_name" "$filename"
     rm "$filename"
     mv "$archive_name" "$builddir"
@@ -127,7 +129,7 @@ gobuild-macos() {
   for arch in amd64 arm64; do
     archive_name="$name-macos-$arch-$VERSION.dmg"
     filename="$name"
-    MACOSX_DEPLOYMENT_TARGET=$MACOS_MIN_VERSION CGO_ENABLED=1 GOOS=darwin GOARCH=$arch go build -trimpath -ldflags "-buildid= -s -w -X github.com/anywherelan/awl/config.Version=${VERSION}" -o "$filename" || exit 1
+    MACOSX_DEPLOYMENT_TARGET=$MACOS_MIN_VERSION CGO_ENABLED=1 GOOS=darwin GOARCH=$arch go build -tags "$desktop_go_tags" -trimpath -ldflags "-buildid= -s -w -X github.com/anywherelan/awl/config.Version=${VERSION}" -o "$filename" || exit 1
 
     minos="$(otool -l "$filename" | awk '/LC_BUILD_VERSION/ {found = 1} found && $1 == "minos" {print $2; exit}')"
     if [ "$minos" != "$MACOS_MIN_VERSION" ]; then
@@ -155,7 +157,7 @@ gobuild-windows() {
     install-wintun "$arch"
     archive_name="$name-windows-$arch-$VERSION.zip"
     filename="$name.exe"
-    CGO_ENABLED=0 GOOS=windows GOARCH=$arch go build -trimpath -ldflags "-buildid= -s -w -H windowsgui -X github.com/anywherelan/awl/config.Version=${VERSION}" -o "$filename"
+    CGO_ENABLED=0 GOOS=windows GOARCH=$arch go build -tags "$desktop_go_tags" -trimpath -ldflags "-buildid= -s -w -H windowsgui -X github.com/anywherelan/awl/config.Version=${VERSION}" -o "$filename"
     zip "$archive_name" "$filename"
     rm "$filename"
     mv "$archive_name" "$builddir"
@@ -169,7 +171,7 @@ gobuild-windows7() {
     install-wintun "$arch"
     archive_name="$name-windows7-$arch-$VERSION.zip"
     filename="$name.exe"
-    CGO_ENABLED=0 GOOS=windows GOARCH=$arch go build -trimpath -ldflags "-buildid= -s -w -H windowsgui -X github.com/anywherelan/awl/config.Version=${VERSION} -X github.com/anywherelan/awl/config.IsWindows7=true" -o "$filename"
+    CGO_ENABLED=0 GOOS=windows GOARCH=$arch go build -tags "$desktop_go_tags" -trimpath -ldflags "-buildid= -s -w -H windowsgui -X github.com/anywherelan/awl/config.Version=${VERSION} -X github.com/anywherelan/awl/config.IsWindows7=true" -o "$filename"
     zip "$archive_name" "$filename"
     rm "$filename"
     mv "$archive_name" "$builddir"
@@ -256,7 +258,7 @@ build-awl-tray() {
     archive_name="$archive_name.tar.gz"
   fi
   cd "$awldir/cmd/awl-tray"
-  CGO_ENABLED=0 go build -trimpath -ldflags "-buildid= -s -w -X github.com/anywherelan/awl/config.Version=${VERSION}" -o "$filename"
+  CGO_ENABLED=0 go build -tags "$desktop_go_tags" -trimpath -ldflags "-buildid= -s -w -X github.com/anywherelan/awl/config.Version=${VERSION}" -o "$filename"
   if [ "$goos" == "windows" ]; then
     zip "$archive_name" "$filename"
   elif [ "$goos" == "linux" ]; then
