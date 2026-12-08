@@ -391,6 +391,23 @@ func (a *Application) init() {
 						},
 					},
 					{
+						Name:  "vpn_tunneling",
+						Usage: "Turn VPN traffic with a known peer on or off, both ways, VPN gateway included; the peer stays known and connected",
+						Flags: peerSelectorFlags(
+							&cli.BoolFlag{
+								Name:     "enable",
+								Usage:    "true to turn VPN traffic on, false to turn it off",
+								Required: true,
+							},
+						),
+						Before: func(ctx context.Context, cmd *cli.Command) (context.Context, error) {
+							return ctx, a.initApiAndPeerIdRequired(cmd)
+						},
+						Action: func(ctx context.Context, cmd *cli.Command) error {
+							return setVPNTunneling(a.api, cmd.String(flagPeerID), cmd.Bool("enable"), cmd.Writer)
+						},
+					},
+					{
 						Name:  "invite",
 						Usage: "Manage invite links: a peer that uses one is added without a manual accept",
 						Commands: []*cli.Command{
