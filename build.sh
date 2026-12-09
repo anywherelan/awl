@@ -189,22 +189,21 @@ clean() {
 }
 
 # build flutter web
-build-web() {
-  cd "$awldir"
-  rm -rf static/
-  cd "$awlflutterdir"
-  flutter build web --release --no-web-resources-cdn --pwa-strategy=none --csp
-  # TODO: compress static dir into a .zip to save ~6 MB per binary (10 MB --> 4 MB)
-  cp -r "$awlflutterdir/build/web" "$awldir/static"
-  cd "$awldir"
+build-web() (
+  cd "$awlflutterdir" || exit 1
+  flutter build web --release --no-web-resources-cdn --pwa-strategy=none --csp || exit 1
+
+  staging=$(mktemp -d) || exit 1
+  trap 'rm -rf "$staging"' EXIT
+  cp -r build/web "$staging/web" || exit 1
   # unused canvaskit variants
-  rm -rf static/canvaskit/*symbols
-  rm -rf static/canvaskit/skwasm*
-  rm -rf static/canvaskit/chromium
-  # extra 1.3 MB for "About Anywherelan" -> "VIEW LICENSES" page
-  # note: compressed it doesn't take much space
-  rm -rf static/assets/NOTICES
-}
+  rm -rf "$staging/web/canvaskit/"*symbols "$staging/web/canvaskit/"skwasm* "$staging/web/canvaskit/chromium"
+
+  cd "$awldir" || exit 1
+  # Use zipstatic for reproducible builds with stable entry order and timestamps.
+  go run ./tools/zipstatic "$staging/web" "$staging/static.zip" || exit 1
+  rm -rf static/ && mkdir static && mv "$staging/static.zip" static/
+)
 
 # build android library
 build-android-lib() {
@@ -279,7 +278,7 @@ case "${1:-default}" in
 release)
   clean
   download-wintun true
-  build-web
+  build-web || exit 1
   build-android
   build-desktop-cross
   ;;

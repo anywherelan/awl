@@ -3,7 +3,6 @@ package awl
 import (
 	"context"
 	"crypto/rand"
-	"embed"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -59,17 +58,6 @@ const (
 	logBufSize = 1 << 20
 	dnsPort    = 53
 )
-
-//go:embed static
-var frontendStatic embed.FS
-
-func FrontendStatic() fs.FS {
-	fsys, err := fs.Sub(frontendStatic, "static")
-	if err != nil {
-		panic(err)
-	}
-	return fsys
-}
 
 //	@title			Anywherelan API
 //	@version		0.1
