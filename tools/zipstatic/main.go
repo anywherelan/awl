@@ -26,6 +26,7 @@ func main() {
 }
 
 func writeArchive(src fs.FS, output string) (err error) {
+	//nolint:gosec
 	file, err := os.Create(output)
 	if err != nil {
 		return err
