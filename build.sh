@@ -1,12 +1,15 @@
 #!/bin/bash
 
+set -eo pipefail
+
 awldir=$(pwd)
 builddir="$awldir/build"
 mkdir -p "$builddir"
 awlflutterdir="$awldir/../awl-flutter"
-tempdir=$(dirname $(mktemp -u))
+tempdir=${TMPDIR:-/tmp}
 
 wintun_version="wintun-0.14.1"
+wintun_dir="$tempdir/$wintun_version"
 
 # minimum macOS version for awl-tray: MACOSX_DEPLOYMENT_TARGET and LSMinimumSystemVersion.
 # keep in sync with Go's minimum macOS version
@@ -18,45 +21,56 @@ VERSION=$(git describe --tags --always --abbrev=8 --dirty)
 validator_go_tag="validator_novalidatefn"
 desktop_go_tags="urfave_cli_no_template,$validator_go_tag"
 
-# download dependencies
-download-wintun() {
-  echo "check dependencies"
-
-  goos="$(go env GOOS)"
-  local force_download="$1"
-  if [ "$force_download" != "true" ] && [ "$goos" != "windows" ]; then
-    echo "dependencies loaded successfully"
-    return
+# Cache the driver package by version. The embedded DLL changes with GOARCH.
+download-wintun() (
+  if [[ -d "$wintun_dir/wintun/bin" ]]; then
+    exit 0
   fi
 
-  if [[ ! -e "$tempdir/$wintun_version" ]]; then
-    download_url="https://www.wintun.net/builds/$wintun_version.zip"
-    if type "wget" >/dev/null; then
-      wget "$download_url"
-    elif type "curl" >/dev/null; then
-      curl -sSL "$download_url" >"$wintun_version.zip"
-    else
-      echo "wget or curl could not be found. Please install it"
-      exit 1
-    fi
-
-    unzip "$wintun_version.zip" -d "$tempdir/$wintun_version"
-    rm -f "$wintun_version.zip"
+  local staging download_url
+  staging=$(mktemp -d "$tempdir/$wintun_version.XXXXXX")
+  trap '
+    cd "$awldir"
+    rm -rf "$staging"
+  ' EXIT
+  cd "$staging"
+  download_url="https://www.wintun.net/builds/$wintun_version.zip"
+  echo "Downloading $wintun_version"
+  if command -v wget >/dev/null; then
+    wget -O wintun.zip "$download_url"
+  elif command -v curl >/dev/null; then
+    curl -fsSL -o wintun.zip "$download_url"
+  else
+    echo "Install wget or curl to download Wintun" >&2
+    exit 1
   fi
 
-  echo "dependencies loaded successfully"
-}
+  if command -v unzip >/dev/null; then
+    unzip -q wintun.zip
+  elif command -v powershell.exe >/dev/null; then
+    powershell.exe -NoProfile -NonInteractive -Command 'Expand-Archive -LiteralPath wintun.zip -DestinationPath . -ErrorAction Stop'
+  else
+    echo "Install unzip or PowerShell to extract Wintun" >&2
+    exit 1
+  fi
+
+  mkdir -p "$wintun_dir"
+  mv wintun "$wintun_dir/"
+)
 
 install-wintun() {
-  if [[ ! -e "$tempdir/$wintun_version" ]]; then
-    return
+  download-wintun
+
+  local wintunarch="$1"
+  if [[ $wintunarch == 386 ]]; then
+    wintunarch=x86
   fi
-  arch="$1"
-  wintunarch="$arch"
-  if [ "$arch" == "386" ]; then
-    wintunarch="x86"
+  local dll="$wintun_dir/wintun/bin/$wintunarch/wintun.dll"
+  if [[ ! -s "$dll" ]]; then
+    echo "Missing Wintun DLL: $dll" >&2
+    return 1
   fi
-  cp "$tempdir/$wintun_version/wintun/bin/$wintunarch/wintun.dll" "$awldir/embeds/wintun.dll"
+  cp "$dll" "$awldir/embeds/wintun.dll"
 }
 
 # build for linux OS
@@ -92,11 +106,11 @@ build-macos-icon() {
   iconset="$(mktemp -d)/AppIcon.iconset"
   mkdir -p "$iconset"
   for size in 16 32 128 256 512; do
-    sips -z "$size" "$size" "$src_png" --out "$iconset/icon_${size}x${size}.png" >/dev/null || exit 1
-    sips -z $((size * 2)) $((size * 2)) "$src_png" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null || exit 1
+    sips -z "$size" "$size" "$src_png" --out "$iconset/icon_${size}x${size}.png" >/dev/null
+    sips -z $((size * 2)) $((size * 2)) "$src_png" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
   done
-  iconutil -c icns "$iconset" -o "$out_icns" || exit 1
-  rm -rf "$(dirname "$iconset")"
+  iconutil -c icns "$iconset" -o "$out_icns"
+  rm -rf "${iconset%/*}"
 }
 
 # assemble and ad-hoc sign Anywherelan.app, macOS only
@@ -115,11 +129,11 @@ build-macos-app() {
   cp "$icns" "$app/Contents/Resources/AppIcon.icns"
   sed -e "s/@VERSION@/$bundle_version/g" -e "s/@MACOS_MIN_VERSION@/$MACOS_MIN_VERSION/g" \
     "$macosdir/Info.plist" >"$app/Contents/Info.plist"
-  plutil -lint "$app/Contents/Info.plist" || exit 1
+  plutil -lint "$app/Contents/Info.plist"
 
   # the whole bundle is signed: the signature of the binary covers Info.plist and resources
-  codesign --force -s - "$app" || exit 1
-  codesign --verify --deep --strict "$app" || exit 1
+  codesign --force -s - "$app"
+  codesign --verify --deep --strict "$app"
 }
 
 # build for macOS: Anywherelan.app in a dmg
@@ -130,9 +144,12 @@ gobuild-macos() {
   for arch in amd64 arm64; do
     archive_name="$name-macos-$arch-$VERSION.dmg"
     filename="$name"
-    MACOSX_DEPLOYMENT_TARGET=$MACOS_MIN_VERSION CGO_ENABLED=1 GOOS=darwin GOARCH=$arch go build -tags "$desktop_go_tags" -trimpath -ldflags "-buildid= -s -w -X github.com/anywherelan/awl/config.Version=${VERSION}" -o "$filename" || exit 1
+    MACOSX_DEPLOYMENT_TARGET=$MACOS_MIN_VERSION CGO_ENABLED=1 GOOS=darwin GOARCH=$arch go build -tags "$desktop_go_tags" -trimpath -ldflags "-buildid= -s -w -X github.com/anywherelan/awl/config.Version=${VERSION}" -o "$filename"
 
-    minos="$(otool -l "$filename" | awk '/LC_BUILD_VERSION/ {found = 1} found && $1 == "minos" {print $2; exit}')"
+    minos="$(otool -l "$filename" | awk '
+      /LC_BUILD_VERSION/ { found = 1 }
+      found && !reported && $1 == "minos" { print $2; reported = 1 }
+    ')"
     if [ "$minos" != "$MACOS_MIN_VERSION" ]; then
       echo "error: $filename ($arch) has minos '$minos', expected '$MACOS_MIN_VERSION'"
       exit 1
@@ -141,14 +158,14 @@ gobuild-macos() {
     staging="$(mktemp -d)"
     build-macos-app "$filename" "$icns" "$staging/Anywherelan.app"
     ln -s /Applications "$staging/Applications"
-    hdiutil create -volname Anywherelan -srcfolder "$staging" -format UDZO -ov "$archive_name" || exit 1
-    hdiutil verify "$archive_name" || exit 1
+    hdiutil create -volname Anywherelan -srcfolder "$staging" -format UDZO -ov "$archive_name"
+    hdiutil verify "$archive_name"
 
     rm -rf "$staging"
     rm "$filename"
     mv "$archive_name" "$builddir"
   done
-  rm -rf "$(dirname "$icns")"
+  rm -rf "${icns%/*}"
 }
 
 # build for windows OS
@@ -190,19 +207,21 @@ clean() {
 
 # build flutter web
 build-web() (
-  cd "$awlflutterdir" || exit 1
-  flutter build web --release --no-web-resources-cdn --pwa-strategy=none --csp || exit 1
+  cd "$awlflutterdir"
+  flutter build web --release --no-web-resources-cdn --pwa-strategy=none --csp
 
-  staging=$(mktemp -d) || exit 1
+  staging=$(mktemp -d)
   trap 'rm -rf "$staging"' EXIT
-  cp -r build/web "$staging/web" || exit 1
+  cp -r build/web "$staging/web"
   # unused canvaskit variants
   rm -rf "$staging/web/canvaskit/"*symbols "$staging/web/canvaskit/"skwasm* "$staging/web/canvaskit/chromium"
 
-  cd "$awldir" || exit 1
+  cd "$awldir"
   # Use zipstatic for reproducible builds with stable entry order and timestamps.
-  go run ./tools/zipstatic "$staging/web" "$staging/static.zip" || exit 1
-  rm -rf static/ && mkdir static && mv "$staging/static.zip" static/
+  go run ./tools/zipstatic "$staging/web" "$staging/static.zip"
+  rm -rf static/
+  mkdir static
+  mv "$staging/static.zip" static/
 )
 
 # build android library
@@ -211,7 +230,7 @@ build-android-lib() {
   # about `-checklinkname=0` https://github.com/wlynxg/anet#how-to-build-with-go-1230-or-later
   gomobile bind -tags "$validator_go_tag" -androidapi 24 -trimpath \
     -ldflags "-buildid= -linkmode=external -extldflags=-Wl,-z,max-page-size=16384 -s -w -checklinkname=0 -X github.com/anywherelan/awl/config.Version=${VERSION}" \
-    -o anywherelan.aar -target=android . || { echo "gomobile bind failed"; exit 1; }
+    -o anywherelan.aar -target=android .
   mkdir -p "$awlflutterdir/android/app/src/main/libs"
   mv anywherelan.aar "$awlflutterdir/android/app/src/main/libs/"
 }
@@ -277,8 +296,9 @@ build-desktop-cross() {
 case "${1:-default}" in
 release)
   clean
-  download-wintun true
-  build-web || exit 1
+  # Fetch the driver before the longer Flutter and Android builds.
+  download-wintun
+  build-web
   build-android
   build-desktop-cross
   ;;
@@ -287,7 +307,6 @@ release-macos)
   gobuild-macos awl-tray
   ;;
 release-windows7)
-  download-wintun true
   cd "$awldir/cmd/awl"
   gobuild-windows7 awl
   cd "$awldir/cmd/awl-tray"
@@ -303,17 +322,21 @@ android)
   build-android
   ;;
 awl-tray)
-  download-wintun
   build-awl-tray
   ;;
 deps)
-  download-wintun
-  install-wintun "$(go env GOARCH)"
+  goos=$(go env GOOS)
+  if [[ $goos == windows ]]; then
+    arch=$(go env GOARCH)
+    install-wintun "$arch"
+    echo "Wintun installed"
+  fi
   ;;
 clean)
   clean
   ;;
 *)
-  echo "unknown command '$@'"
+  printf "unknown command '%s'\n" "${1:-}" >&2
+  exit 2
   ;;
 esac
