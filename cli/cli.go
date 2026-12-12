@@ -92,11 +92,10 @@ func (a *Application) Run() {
 
 func (a *Application) init() {
 	a.cliapp = &cli.Command{
-		Name:                          binaryName + " " + CliCommandName,
-		Description:                   cliDescription,
-		CustomRootCommandHelpTemplate: cli.RootCommandHelpTemplate + cliHelpFooter,
-		Version:                       config.Version,
-		Usage:                         projectTagline,
+		Name:        binaryName + " " + CliCommandName,
+		Description: cliDescription,
+		Version:     config.Version,
+		Usage:       projectTagline,
 		Flags: []cli.Flag{
 			&cli.StringFlag{
 				Name:     "api_addr",

@@ -3,7 +3,9 @@ module awl-tray
 go 1.27.3
 
 replace (
+	fyne.io/systray => github.com/pymq/systray-fyne v1.10.1-0.20261211112256-8f4a751ca313
 	github.com/anywherelan/awl => ../../
+	github.com/godbus/dbus/v5 => github.com/pymq/dbus/v5 v5.0.5-0.20261211112248-18d39f9fe829
 	github.com/haxii/socks5 => github.com/anywherelan/socks5 v0.0.0-20260412023451-3f08306d7836
 	github.com/ipfs/go-log/v2 => github.com/anywherelan/go-log/v2 v2.0.3-0.20221101180049-46e3967f6fe5
 	github.com/ncruces/zenity => github.com/pymq/zenity v0.0.0-20230509161854-c117c448544d

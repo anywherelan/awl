@@ -2,7 +2,10 @@ package cli
 
 import (
 	"fmt"
+	"io"
 	"runtime"
+
+	"github.com/urfave/cli/v3"
 
 	"github.com/anywherelan/awl/config"
 )
@@ -27,17 +30,27 @@ This CLI controls a running awl server through its local HTTP API.`
 // cliHelpFooter follows the standard app help, after GLOBAL OPTIONS.
 const cliHelpFooter = `
 EXAMPLES:
-   {{.FullName}} me status                                # server status and network stats
-   {{.FullName}} me id                                    # your peer id and a link to share
-   {{.FullName}} peers status                             # known peers and their status
-   {{.FullName}} peers invite create                      # link that adds a peer without a manual accept
-   {{.FullName}} peers add --pid <peer id> --name laptop  # invite a peer, or accept its invitation
+   %[1]s me status                                # server status and network stats
+   %[1]s me id                                    # your peer id and a link to share
+   %[1]s peers status                             # known peers and their status
+   %[1]s peers invite create                      # link that adds a peer without a manual accept
+   %[1]s peers add --pid <peer id> --name laptop  # invite a peer, or accept its invitation
 
 LEARN MORE:
    Website:  ` + websiteURL + `
    CLI docs: https://github.com/anywherelan/awl#terminal-based-client
    Issues:   https://github.com/anywherelan/awl/issues
 `
+
+func init() {
+	cli.HelpPrinter = func(out io.Writer, template string, data any) {
+		cli.DefaultPrintHelp(out, template, data)
+		cmd, ok := data.(*cli.Command)
+		if ok && template == cli.RootCommandHelpTemplate && cmd.Name == binaryName+" "+CliCommandName {
+			_, _ = fmt.Fprintf(out, cliHelpFooter, cmd.FullName())
+		}
+	}
+}
 
 // startsWithoutCommand names what the binary starts when run without a command.
 func (a *Application) startsWithoutCommand() string {
