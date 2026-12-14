@@ -216,6 +216,23 @@ definitions:
         description: peer that is set as proxy
         type: string
     type: object
+  config.SplitTunnelingConfig:
+    properties:
+      apps:
+        description: Apps holds Android package names. Turning the filter off keeps
+          the selection.
+        items:
+          type: string
+        type: array
+      mode:
+        description: Mode is off, include (only the selected apps), or exclude (all
+          other apps).
+        enum:
+          - "off"
+          - include
+          - exclude
+        type: string
+    type: object
   config.UpdateConfig:
     properties:
       lowestPriorityChan:
@@ -243,6 +260,10 @@ definitions:
           or zero value defaults to 1400 for new configs and 3500 for existing
           configs. Nonzero values outside the range 1280 to 3500 prevent startup.
         type: integer
+      splitTunneling:
+        allOf:
+          - $ref: '#/definitions/config.SplitTunnelingConfig'
+        description: SplitTunneling selects which Android apps use the VPN interface.
     type: object
   config.VPNGatewayConfig:
     properties:

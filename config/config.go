@@ -117,6 +117,8 @@ type (
 		// or zero value defaults to 1400 for new configs and 3500 for existing
 		// configs. Nonzero values outside the range 1280 to 3500 prevent startup.
 		MTU int `json:"mtu,omitempty"`
+		// SplitTunneling selects which Android apps use the VPN interface.
+		SplitTunneling *SplitTunnelingConfig `json:"splitTunneling,omitempty"`
 	}
 	// VPNGatewayConfig configures full-tunnel VPN gateway mode.
 	//

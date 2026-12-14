@@ -4,6 +4,7 @@ package anywherelan
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/netip"
 	"os"
@@ -79,6 +80,19 @@ func GetConfig() string {
 
 	data := conf.Export()
 	return string(data)
+}
+
+// SetSplitTunneling updates the running config with the mode and Android package
+// names from settingsJSON. The host applies the filter when it builds the TUN.
+func SetSplitTunneling(settingsJSON string) error {
+	if globalApp == nil || globalApp.Conf == nil {
+		return fmt.Errorf("server is not running")
+	}
+	var settings config.SplitTunnelingConfig
+	if err := json.Unmarshal([]byte(settingsJSON), &settings); err != nil {
+		return fmt.Errorf("invalid split tunneling settings: %w", err)
+	}
+	return globalApp.Conf.SetSplitTunneling(settings)
 }
 
 // SocketProtector is the interface that the Android host app must implement
