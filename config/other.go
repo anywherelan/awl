@@ -189,6 +189,11 @@ func ImportConfig(data []byte, directory string) error {
 	if err != nil {
 		return fmt.Errorf("invalid format: %v", err)
 	}
+	if settings := conf.VPNConfig.SplitTunneling; settings != nil {
+		if err := settings.validate(); err != nil {
+			return err
+		}
+	}
 
 	path := filepath.Join(directory, AppConfigFilename)
 	err = writeFileAtomic(path, data)
@@ -241,6 +246,10 @@ func setDefaults(conf *Config, bus awlevent.Bus, goos string) {
 		conf.HttpListenOnAdminHost = true
 	}
 
+	if conf.VPNConfig.SplitTunneling == nil {
+		conf.VPNConfig.SplitTunneling = &SplitTunnelingConfig{Mode: "off"}
+	}
+	conf.VPNConfig.SplitTunneling.normalizeApps()
 	if conf.VPNConfig.IPNet == "" {
 		conf.VPNConfig.IPNet = DefaultVPNNetworkSubnet
 	}
@@ -427,6 +436,9 @@ func (c *Config) ValidateForStartup() error {
 	}
 	if mtu := c.VPNConfig.MTU; mtu < vpn.MinInterfaceMTU || mtu > vpn.MaxInterfaceMTU {
 		return fmt.Errorf("vpn.mtu %d: must be between %d and %d", mtu, vpn.MinInterfaceMTU, vpn.MaxInterfaceMTU)
+	}
+	if settings := c.VPNConfig.SplitTunneling; c.appType == AppTypeAwlAndroid && settings != nil {
+		return settings.validate()
 	}
 
 	return nil
