@@ -1,6 +1,7 @@
 package awldns
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/netip"
@@ -16,6 +17,7 @@ import (
 )
 
 const (
+	upstreamTimeout   = 4 * time.Second
 	defaultTTL        = 60 * time.Second
 	defaultTTLSeconds = uint32(defaultTTL / time.Second)
 	ptrV4Suffix       = ".in-addr.arpa."
@@ -33,6 +35,8 @@ const (
 )
 
 type Resolver struct {
+	ctx       context.Context
+	cancel    context.CancelFunc
 	udpServer *dns.Server
 	tcpServer *dns.Server
 	udpClient *dns.Client
@@ -61,11 +65,13 @@ func NewResolverFromListeners(udpConn net.PacketConn, tcpListener net.Listener, 
 	r.udpServer.PacketConn = udpConn
 	r.tcpServer.Listener = tcpListener
 	if err := r.startServer(r.udpServer, netUDP, &r.udpServerWorking); err != nil {
+		r.cancel()
 		_ = udpConn.Close()
 		_ = tcpListener.Close()
 		return nil, err
 	}
 	if err := r.startServer(r.tcpServer, netTCP, &r.tcpServerWorking); err != nil {
+		r.cancel()
 		_ = r.udpServer.Shutdown()
 		_ = tcpListener.Close()
 		return nil, err
@@ -74,13 +80,18 @@ func NewResolverFromListeners(udpConn net.PacketConn, tcpListener net.Listener, 
 }
 
 func newResolver(dnsAddress string) *Resolver {
+	ctx, cancel := context.WithCancel(context.Background())
 	r := &Resolver{
+		ctx:    ctx,
+		cancel: cancel,
 		logger: log.Logger("awl/dns"),
 		udpClient: &dns.Client{
-			Net: netUDP,
+			Net:         netUDP,
+			ReadTimeout: upstreamTimeout,
 		},
 		tcpClient: &dns.Client{
-			Net: netTCP,
+			Net:         netTCP,
+			ReadTimeout: upstreamTimeout,
 		},
 		dnsAddress: dnsAddress,
 	}
@@ -165,6 +176,7 @@ func (r *Resolver) DNSAddress() string {
 }
 
 func (r *Resolver) Close() {
+	r.cancel()
 	err := r.udpServer.Shutdown()
 	if err != nil {
 		r.logger.Warnf("shutdown udp server: %v", err)
@@ -277,10 +289,12 @@ func (r *Resolver) dnsProxyHandler(resp dns.ResponseWriter, req *dns.Msg) {
 		dnsClient = r.tcpClient
 	}
 
-	upstreamResp, _, err := dnsClient.Exchange(req, cfg.upstreamDNS)
+	upstreamResp, err := r.exchangeUpstream(dnsClient, req, cfg.upstreamDNS)
 	if err != nil {
-		metrics.DNSQueryErrorsTotal.Inc()
-		r.logger.Warnf("forward %s to upstream dns %s over %s: %v", describeQuery(req), cfg.upstreamDNS, dnsClient.Net, err)
+		if r.ctx.Err() == nil {
+			metrics.DNSQueryErrorsTotal.Inc()
+			r.logger.Warnf("forward %s to upstream dns %s over %s: %v", describeQuery(req), cfg.upstreamDNS, dnsClient.Net, err)
+		}
 		m := new(dns.Msg)
 		m.SetRcode(req, dns.RcodeServerFailure)
 		_ = resp.WriteMsg(m)
@@ -288,6 +302,25 @@ func (r *Resolver) dnsProxyHandler(resp dns.ResponseWriter, req *dns.Msg) {
 	}
 
 	_ = resp.WriteMsg(upstreamResp)
+}
+
+func (r *Resolver) exchangeUpstream(client *dns.Client, req *dns.Msg, addr string) (*dns.Msg, error) {
+	// Dialing spends part of the time available for the reply.
+	ctx, cancel := context.WithTimeout(r.ctx, client.ReadTimeout)
+	defer cancel()
+	conn, err := client.DialContext(ctx, addr)
+	if err != nil {
+		return nil, err
+	}
+
+	// ExchangeWithConnContext sets I/O deadlines. Close the socket on
+	// shutdown so a pending read doesn't wait for its deadline.
+	stop := context.AfterFunc(r.ctx, func() { _ = conn.Close() })
+	resp, _, err := client.ExchangeWithConnContext(ctx, req, conn)
+	if stop() {
+		_ = conn.Close()
+	}
+	return resp, err
 }
 
 // describeQuery returns the first question of req for the log, as

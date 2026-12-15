@@ -32,7 +32,7 @@ var (
 )
 
 func TestDNS(t *testing.T) {
-	addr := newTestResolver(t)
+	addr := newTestResolver(t).DNSAddress()
 
 	cases := []struct {
 		name  string
@@ -87,6 +87,86 @@ func TestDNS(t *testing.T) {
 			require.ElementsMatch(t, tc.want, got)
 		})
 	}
+}
+
+func TestUpstreamTimeout(t *testing.T) {
+	const timeout = 200 * time.Millisecond
+	for _, network := range []string{netUDP, netTCP} {
+		t.Run(network, func(t *testing.T) {
+			upstream := newTestUpstream(t, network, func(w dns.ResponseWriter, req *dns.Msg) {
+				if req.Question[0].Name == "silent.invalid." {
+					return
+				}
+				time.Sleep(20 * time.Millisecond)
+				_ = w.WriteMsg(new(dns.Msg).SetReply(req))
+			})
+
+			r := newTestResolver(t)
+			for _, client := range []*dns.Client{r.udpClient, r.tcpClient} {
+				require.Equal(t, 4*time.Second, client.ReadTimeout)
+				client.ReadTimeout = timeout
+			}
+			r.ReceiveConfiguration(upstream, nil, nil)
+
+			reply := exchange(t, network, r.DNSAddress(), "delayed.invalid.", dns.TypeA)
+			require.Equal(t, dns.RcodeSuccess, reply.Rcode)
+
+			start := time.Now()
+			reply = exchange(t, network, r.DNSAddress(), "silent.invalid.", dns.TypeA)
+			require.Equal(t, dns.RcodeServerFailure, reply.Rcode)
+			require.GreaterOrEqual(t, time.Since(start), timeout/2)
+		})
+	}
+}
+
+func TestCloseDuringUpstreamQuery(t *testing.T) {
+	for _, network := range []string{netUDP, netTCP} {
+		t.Run(network, func(t *testing.T) {
+			received := make(chan struct{})
+			upstream := newTestUpstream(t, network, func(dns.ResponseWriter, *dns.Msg) {
+				close(received)
+			})
+			r := newTestResolver(t)
+			r.ReceiveConfiguration(upstream, nil, nil)
+
+			conn, err := dns.Dial(network, r.DNSAddress())
+			require.NoError(t, err)
+			defer conn.Close()
+			require.NoError(t, conn.WriteMsg(new(dns.Msg).SetQuestion("silent.invalid.", dns.TypeA)))
+			select {
+			case <-received:
+			case <-time.After(2 * time.Second):
+				t.Fatal("upstream did not receive the query")
+			}
+
+			start := time.Now()
+			r.Close()
+			require.Less(t, time.Since(start), time.Second)
+		})
+	}
+}
+
+func newTestUpstream(t *testing.T, network string, handler dns.HandlerFunc) string {
+	t.Helper()
+	ready := make(chan struct{})
+	srv := &dns.Server{
+		Net:               network,
+		Addr:              "127.0.0.1:0",
+		Handler:           handler,
+		NotifyStartedFunc: func() { close(ready) },
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- srv.ListenAndServe() }()
+	select {
+	case <-ready:
+	case err := <-stopped:
+		t.Fatalf("start upstream: %v", err)
+	}
+	t.Cleanup(func() { require.NoError(t, srv.Shutdown()) })
+	if network == netTCP {
+		return srv.Listener.Addr().String()
+	}
+	return srv.PacketConn.LocalAddr().String()
 }
 
 func TestPTRNameToAddr(t *testing.T) {
@@ -152,16 +232,20 @@ func TestResolverFromListeners(t *testing.T) {
 }
 
 // newTestResolver starts a resolver serving testNames and testNamesV6 on a
-// free local port and returns its address once it serves.
-func newTestResolver(t *testing.T) string {
+// free local port.
+func newTestResolver(t *testing.T) *Resolver {
 	t.Helper()
 	udpConn, tcpListener := listenOnFreePort(t)
 	addr := tcpListener.Addr().String()
 	resolver, err := NewResolverFromListeners(udpConn, tcpListener, addr)
 	require.NoError(t, err)
-	t.Cleanup(resolver.Close)
+	t.Cleanup(func() {
+		if resolver.ctx.Err() == nil {
+			resolver.Close()
+		}
+	})
 	resolver.ReceiveConfiguration("", testNames, testNamesV6)
-	return addr
+	return resolver
 }
 
 // exchange sends a query for name to the DNS server at addr over network.
