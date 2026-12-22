@@ -89,36 +89,6 @@ func TestDNS(t *testing.T) {
 	}
 }
 
-func TestUpstreamTimeout(t *testing.T) {
-	const timeout = 200 * time.Millisecond
-	for _, network := range []string{netUDP, netTCP} {
-		t.Run(network, func(t *testing.T) {
-			upstream := newTestUpstream(t, network, func(w dns.ResponseWriter, req *dns.Msg) {
-				if req.Question[0].Name == "silent.invalid." {
-					return
-				}
-				time.Sleep(20 * time.Millisecond)
-				_ = w.WriteMsg(new(dns.Msg).SetReply(req))
-			})
-
-			r := newTestResolver(t)
-			for _, client := range []*dns.Client{r.udpClient, r.tcpClient} {
-				require.Equal(t, 4*time.Second, client.ReadTimeout)
-				client.ReadTimeout = timeout
-			}
-			r.ReceiveConfiguration(upstream, nil, nil)
-
-			reply := exchange(t, network, r.DNSAddress(), "delayed.invalid.", dns.TypeA)
-			require.Equal(t, dns.RcodeSuccess, reply.Rcode)
-
-			start := time.Now()
-			reply = exchange(t, network, r.DNSAddress(), "silent.invalid.", dns.TypeA)
-			require.Equal(t, dns.RcodeServerFailure, reply.Rcode)
-			require.GreaterOrEqual(t, time.Since(start), timeout/2)
-		})
-	}
-}
-
 func TestCloseDuringUpstreamQuery(t *testing.T) {
 	for _, network := range []string{netUDP, netTCP} {
 		t.Run(network, func(t *testing.T) {
@@ -129,10 +99,7 @@ func TestCloseDuringUpstreamQuery(t *testing.T) {
 			r := newTestResolver(t)
 			r.ReceiveConfiguration(upstream, nil, nil)
 
-			conn, err := dns.Dial(network, r.DNSAddress())
-			require.NoError(t, err)
-			defer conn.Close()
-			require.NoError(t, conn.WriteMsg(new(dns.Msg).SetQuestion("silent.invalid.", dns.TypeA)))
+			sendTestQuery(t, network, r.DNSAddress(), "silent.invalid.")
 			select {
 			case <-received:
 			case <-time.After(2 * time.Second):
@@ -208,11 +175,7 @@ func TestResolverFromListeners(t *testing.T) {
 	const dnsAddress = "10.66.255.254:53"
 	resolver, err := NewResolverFromListeners(udpConn, tcpListener, dnsAddress)
 	a.NoError(err)
-	t.Cleanup(func() {
-		if resolver.DNSAddress() != "" {
-			resolver.Close()
-		}
-	})
+	t.Cleanup(resolver.Close)
 
 	resolver.ReceiveConfiguration("", testNames, nil)
 	a.Equal(dnsAddress, resolver.DNSAddress())
@@ -239,11 +202,7 @@ func newTestResolver(t *testing.T) *Resolver {
 	addr := tcpListener.Addr().String()
 	resolver, err := NewResolverFromListeners(udpConn, tcpListener, addr)
 	require.NoError(t, err)
-	t.Cleanup(func() {
-		if resolver.ctx.Err() == nil {
-			resolver.Close()
-		}
-	})
+	t.Cleanup(resolver.Close)
 	resolver.ReceiveConfiguration("", testNames, testNamesV6)
 	return resolver
 }

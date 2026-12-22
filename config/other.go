@@ -15,9 +15,10 @@ import (
 	"time"
 
 	"github.com/ipfs/go-log/v2"
-	"github.com/libp2p/go-libp2p/p2p/host/eventbus"
 	"github.com/moby/sys/atomicwriter"
 	"github.com/multiformats/go-multiaddr"
+
+	"github.com/libp2p/go-libp2p/p2p/host/eventbus"
 
 	"github.com/anywherelan/awl/awldns"
 	"github.com/anywherelan/awl/awlevent"

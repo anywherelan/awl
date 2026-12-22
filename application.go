@@ -27,18 +27,19 @@ import (
 	ds "github.com/ipfs/go-datastore"
 	dssync "github.com/ipfs/go-datastore/sync"
 	"github.com/ipfs/go-log/v2"
-	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p-kad-dht"
+	"github.com/prometheus/client_golang/prometheus"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"golang.zx2c4.com/wireguard/tun"
+
+	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 	libp2pProtocol "github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/libp2p/go-libp2p/p2p/host/eventbus"
 	"github.com/libp2p/go-libp2p/p2p/host/peerstore/pstoremem"
 	rcmgr "github.com/libp2p/go-libp2p/p2p/host/resource-manager"
-	"github.com/prometheus/client_golang/prometheus"
-	"go.uber.org/zap"
-	"go.uber.org/zap/zapcore"
-	"golang.zx2c4.com/wireguard/tun"
 
 	"github.com/anywherelan/awl/api"
 	"github.com/anywherelan/awl/awldns"
@@ -823,17 +824,28 @@ func (a *DNSService) ForceUpstreamDNS(enabled bool) error {
 	if a.dnsResolver == nil || a.forceUpstream == enabled {
 		return nil
 	}
-	android := a.conf.AppType() == config.AppTypeAwlAndroid
-	if !android && (a.dnsOsConfigurator == nil || !a.isAwlDNSSetAsSystem) {
-		return nil
-	}
+	prev := a.upstreamDNS
 	a.forceUpstream = enabled
-	if android {
+	if a.conf.AppType() == config.AppTypeAwlAndroid {
 		a.refreshDNSConfigLocked()
-	} else {
+	} else if a.dnsOsConfigurator != nil && a.isAwlDNSSetAsSystem {
 		a.applyOSDNSConfigLocked()
 	}
+	if a.upstreamDNS == prev {
+		// ReceiveConfiguration already resets the connection on address changes.
+		a.dnsResolver.ResetUpstream()
+	}
 	return nil
+}
+
+// NotifyNetworkChanged drops DNS connections after a change of network,
+// exit node or TUN that leaves the DNS policy unchanged.
+func (a *DNSService) NotifyNetworkChanged() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.dnsResolver != nil {
+		a.dnsResolver.ResetUpstream()
+	}
 }
 
 // SetPrivateDNSStrict updates the system DNS status after Android installs its VPN interface.

@@ -183,6 +183,9 @@ func UpdateTunDevice(tunFD int32) error {
 		logger.Errorf("Swap TUN device to fd %d: %v", tunFD, err)
 		return err
 	}
+	if globalApp.Dns != nil {
+		globalApp.Dns.NotifyNetworkChanged()
+	}
 	logger.Infof("Swapped TUN device to fd %d, VPN gateway client: %v", tunFD, gatewayClientEnabled())
 	return nil
 }
@@ -298,10 +301,16 @@ func SetPrivateDNSStrict(strict bool) {
 	}
 }
 
-// NotifyNetworkChanged tells the running backend to retry known and bootstrap
-// peers after Android switches networks or regains connectivity.
+// NotifyNetworkChanged drops old DNS connections and retries known and
+// bootstrap peers after Android switches networks or regains connectivity.
 func NotifyNetworkChanged() {
-	if globalApp != nil && globalApp.P2p != nil {
+	if globalApp == nil {
+		return
+	}
+	if globalApp.Dns != nil {
+		globalApp.Dns.NotifyNetworkChanged()
+	}
+	if globalApp.P2p != nil {
 		globalApp.P2p.NotifyNetworkChanged()
 	}
 }
