@@ -28,7 +28,6 @@ import (
 	dssync "github.com/ipfs/go-datastore/sync"
 	"github.com/ipfs/go-log/v2"
 	"github.com/libp2p/go-libp2p-kad-dht"
-	madns "github.com/multiformats/go-multiaddr-dns"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -80,7 +79,7 @@ type Application struct {
 	// For tests only:
 	ExtraLibp2pOpts          []libp2p.Option
 	AllowEmptyBootstrapPeers bool
-	p2pDNSResolver           *madns.Resolver
+	p2pDNSServers            []p2p.DNSServer
 	newDNSOSConfigurator     func(string, *tseventbus.Bus) (dns.OSConfigurator, error)
 
 	ctx        context.Context
@@ -509,6 +508,7 @@ func (a *Application) makeP2pHostConfig() p2p.HostConfig {
 	}
 
 	bootstrapPeers := a.Conf.GetBootstrapPeers()
+	resolver := p2p.NewDNSResolver(a.ctx, peerstore, bootstrapPeers, &net.Dialer{Control: socketControl}, a.p2pDNSServers...)
 	return p2p.HostConfig{
 		PrivKeyBytes:             a.Conf.PrivKey(),
 		ListenAddrs:              a.Conf.GetListenAddresses(),
@@ -519,7 +519,7 @@ func (a *Application) makeP2pHostConfig() p2p.HostConfig {
 		SocketControlFunc:        socketControl,
 		VPNPrefixes:              a.vpnPrefixes(),
 		Libp2pOpts: append([]libp2p.Option{
-			libp2p.MultiaddrResolver(p2p.NewDNSResolver(a.ctx, peerstore, bootstrapPeers, a.p2pDNSResolver)),
+			libp2p.MultiaddrResolver(resolver),
 			libp2p.EnableRelay(),
 			libp2p.EnableAutoNATv2(),
 			libp2p.ResourceManager(mgr),

@@ -30,7 +30,6 @@ import (
 	rcmgr "github.com/libp2p/go-libp2p/p2p/host/resource-manager"
 	"github.com/miekg/dns"
 	"github.com/multiformats/go-multiaddr"
-	madns "github.com/multiformats/go-multiaddr-dns"
 	"github.com/quic-go/quic-go/integrationtests/tools/israce"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -42,6 +41,7 @@ import (
 	"github.com/anywherelan/awl/awldns"
 	"github.com/anywherelan/awl/config"
 	"github.com/anywherelan/awl/entity"
+	"github.com/anywherelan/awl/p2p"
 	"github.com/anywherelan/awl/protocol"
 	"github.com/anywherelan/awl/service"
 	"github.com/anywherelan/awl/vpn"
@@ -57,27 +57,29 @@ func TestMakeFriends(t *testing.T) {
 	ts.makeFriends(peer2, peer1)
 }
 
-type slowBootstrapDNS struct {
-	madns.MockResolver
-	started chan context.Context
-}
-
-func (d *slowBootstrapDNS) LookupTXT(ctx context.Context, _ string) ([]string, error) {
-	select {
-	case d.started <- ctx:
-	default:
-	}
-	<-ctx.Done()
-	return nil, ctx.Err()
-}
-
 func TestMakeFriendsWithSlowBootstrapDNS(t *testing.T) {
 	ts := NewTestSuite(t)
 	peer1 := ts.NewTestPeer(true)
 
-	source := &slowBootstrapDNS{started: make(chan context.Context, 1)}
-	resolver, err := madns.NewResolver(madns.WithDefaultResolver(source))
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	ts.NoError(err)
+	t.Cleanup(func() { listener.Close() })
+	started := make(chan struct{})
+	closed := make(chan struct{})
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		defer close(closed)
+		d := dns.Conn{Conn: conn}
+		if _, err := d.ReadMsg(); err == nil {
+			close(started)
+			// Withhold the reply until the client closes the socket.
+			_, _ = d.ReadMsg()
+		}
+	}()
 	seed := ts.bootstrapAddrs[0]
 	peer2 := ts.NewTestPeerWithAppConfig(func(c *config.Config) {
 		// Both addresses must belong to the same node, with no other way into the DHT.
@@ -87,16 +89,55 @@ func TestMakeFriendsWithSlowBootstrapDNS(t *testing.T) {
 			seed.Addrs[0].String() + suffix,
 		}
 	}, func(app *Application) {
-		app.p2pDNSResolver = resolver
+		app.p2pDNSServers = []p2p.DNSServer{{Address: listener.Addr().String()}}
 	})
 
 	select {
-	case lookup := <-source.started:
+	case <-started:
 		ts.Eventually(func() bool { return peer2.app.P2p.IsConnected(seed.ID) }, 5*time.Second, 10*time.Millisecond)
-		ts.NoError(lookup.Err(), "the bootstrap connection must be established while TXT is still pending")
+		select {
+		case <-closed:
+			t.Fatal("the bootstrap connection must be established while TXT is still pending")
+		default:
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the client did not start the bootstrap TXT lookup")
 	}
+	ts.makeFriends(peer2, peer1)
+}
+
+func TestMakeFriendsWithDNSOnlyBootstrap(t *testing.T) {
+	ts := NewTestSuite(t)
+	peer1 := ts.NewTestPeer(true)
+	seed := ts.bootstrapAddrs[0]
+	// Both names exist only on this server. The peer needs TXT and A
+	// before it can make its first connection to the DHT.
+	addr := strings.Replace(seed.Addrs[0].String(), "/ip4/127.0.0.1", "/dns4/host.invalid", 1)
+	ts.Contains(addr, "/dns4/host.invalid")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	ts.NoError(err)
+	srv := &dns.Server{Listener: listener, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		q := req.Question[0]
+		header := dns.RR_Header{Name: q.Name, Rrtype: q.Qtype, Class: dns.ClassINET}
+		reply := new(dns.Msg).SetReply(req)
+		switch {
+		case q.Name == "_dnsaddr.seed.invalid." && q.Qtype == dns.TypeTXT:
+			reply.Answer = []dns.RR{&dns.TXT{Hdr: header, Txt: []string{"dnsaddr=" + addr + "/p2p/" + seed.ID.String()}}}
+		case q.Name == "host.invalid." && q.Qtype == dns.TypeA:
+			reply.Answer = []dns.RR{&dns.A{Hdr: header, A: net.IPv4(127, 0, 0, 1)}}
+		default:
+			t.Errorf("unexpected peer DNS question %v", q)
+		}
+		_ = w.WriteMsg(reply)
+	})}
+	go func() { _ = srv.ActivateAndServe() }()
+	t.Cleanup(func() { _ = srv.Shutdown() })
+	peer2 := ts.NewTestPeerWithAppConfig(func(c *config.Config) {
+		c.P2pNode.BootstrapPeers = []string{"/dnsaddr/seed.invalid/p2p/" + seed.ID.String()}
+	}, func(app *Application) {
+		app.p2pDNSServers = []p2p.DNSServer{{Address: listener.Addr().String()}}
+	})
+	ts.Eventually(func() bool { return peer2.app.P2p.IsConnected(seed.ID) }, 5*time.Second, 10*time.Millisecond)
 	ts.makeFriends(peer2, peer1)
 }
 

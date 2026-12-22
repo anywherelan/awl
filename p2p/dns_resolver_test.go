@@ -17,6 +17,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peerstore"
 	"github.com/libp2p/go-libp2p/core/test"
 	"github.com/libp2p/go-libp2p/p2p/host/peerstore/pstoremem"
+	"github.com/libp2p/go-libp2p/p2p/net/swarm"
 	"github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/client"
 	"github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/relay"
 	ma "github.com/multiformats/go-multiaddr"
@@ -37,7 +38,7 @@ func testResolver(t *testing.T, ctx context.Context, ps peerstore.AddrBook, peer
 	t.Helper()
 	resolver, err := madns.NewResolver(madns.WithDefaultResolver(source))
 	require.NoError(t, err)
-	return NewDNSResolver(ctx, ps, peers, resolver)
+	return newDNSResolver(ctx, ps, peers, swarm.ResolverFromMaDNS{Resolver: resolver})
 }
 
 func TestDNSResolverKnownIP(t *testing.T) {

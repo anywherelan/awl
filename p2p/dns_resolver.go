@@ -2,6 +2,7 @@ package p2p
 
 import (
 	"context"
+	"net"
 	"slices"
 	"sync"
 	"time"
@@ -9,10 +10,8 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/peerstore"
-	"github.com/libp2p/go-libp2p/p2p/net/swarm"
 	"github.com/miekg/dns"
 	ma "github.com/multiformats/go-multiaddr"
-	madns "github.com/multiformats/go-multiaddr-dns"
 )
 
 const (
@@ -27,7 +26,7 @@ const (
 )
 
 type dnsResolver struct {
-	swarm.ResolverFromMaDNS
+	source        network.MultiaddrDNSResolver
 	ctx           context.Context
 	peers         peerstore.AddrBook
 	configuredIPs map[peer.ID][]ma.Multiaddr
@@ -52,19 +51,20 @@ type dnsLookup struct {
 	err     error
 }
 
-// NewDNSResolver lets the client dial known peer IPs and use existing
-// relay connections while the system DNS resolver is slow or unavailable.
-// A nil resolver uses the default system resolver.
-func NewDNSResolver(ctx context.Context, peers peerstore.AddrBook, bootstrap []peer.AddrInfo, resolver *madns.Resolver) network.MultiaddrDNSResolver {
-	if resolver == nil {
-		resolver = madns.DefaultResolver
-	}
+// NewDNSResolver uses the transport dialer's socket control for peer DNS.
+// Known IPs and existing relay connections remain usable while DNS is down.
+func NewDNSResolver(ctx context.Context, peers peerstore.AddrBook, bootstrap []peer.AddrInfo, dialer *net.Dialer, servers ...DNSServer) network.MultiaddrDNSResolver {
+	source := newParallelDNSResolver(dialer, servers)
+	return newDNSResolver(ctx, peers, bootstrap, source)
+}
+
+func newDNSResolver(ctx context.Context, peers peerstore.AddrBook, bootstrap []peer.AddrInfo, source network.MultiaddrDNSResolver) *dnsResolver {
 	r := &dnsResolver{
-		ResolverFromMaDNS: swarm.ResolverFromMaDNS{Resolver: resolver},
-		ctx:               ctx,
-		peers:             peers,
-		configuredIPs:     make(map[peer.ID][]ma.Multiaddr),
-		lookups:           make(map[dnsKey]*dnsLookup),
+		source:        source,
+		ctx:           ctx,
+		peers:         peers,
+		configuredIPs: make(map[peer.ID][]ma.Multiaddr),
+		lookups:       make(map[dnsKey]*dnsLookup),
 	}
 	// A relay dial can supply only a name after the peerstore IPs expire.
 	for _, p := range bootstrap {
@@ -77,8 +77,11 @@ func (r *dnsResolver) ResolveDNSAddr(ctx context.Context, id peer.ID, addr ma.Mu
 	if outputLimit <= 0 {
 		return nil, nil
 	}
-	if len(addr) == 0 || addr[0].Protocol().Code != ma.P_DNSADDR || recursionLimit <= 0 {
-		return r.ResolverFromMaDNS.ResolveDNSAddr(ctx, id, addr, recursionLimit, outputLimit)
+	if len(addr) == 0 {
+		return nil, nil
+	}
+	if addr[0].Protocol().Code != ma.P_DNSADDR || recursionLimit <= 0 {
+		return []ma.Multiaddr{addr}, nil
 	}
 	// Swarm resolves /dnsaddr before asking the circuit transport to
 	// skip resolution. Let that transport dial the relay if necessary.
@@ -136,6 +139,18 @@ func (r *dnsResolver) ResolveDNSAddr(ctx context.Context, id peer.ID, addr ma.Mu
 	}
 }
 
+// Swarm resolves /dns, /dns4 and /dns6 separately, without a peer ID.
+func (r *dnsResolver) ResolveDNSComponent(ctx context.Context, addr ma.Multiaddr, limit int) ([]ma.Multiaddr, error) {
+	if err := r.ctx.Err(); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, dnsLookupTimeout)
+	defer cancel()
+	stop := context.AfterFunc(r.ctx, cancel)
+	defer stop()
+	return r.source.ResolveDNSComponent(ctx, addr, limit)
+}
+
 // makeRoom evicts the oldest completed lookup. Never evict a lookup
 // while other dials can still join it. Called with mu held.
 func (r *dnsResolver) makeRoom() bool {
@@ -164,7 +179,7 @@ func (r *dnsResolver) startLookup(id peer.ID, addr ma.Multiaddr, recursionLimit 
 	go func() {
 		defer close(lookup.done)
 		defer cancel()
-		lookup.addrs, lookup.err = r.ResolverFromMaDNS.ResolveDNSAddr(ctx, id, addr, recursionLimit, maxDNSAddrs)
+		lookup.addrs, lookup.err = r.source.ResolveDNSAddr(ctx, id, addr, recursionLimit, maxDNSAddrs)
 	}()
 	return lookup
 }
