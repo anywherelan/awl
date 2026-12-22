@@ -30,6 +30,7 @@ import (
 	rcmgr "github.com/libp2p/go-libp2p/p2p/host/resource-manager"
 	"github.com/miekg/dns"
 	"github.com/multiformats/go-multiaddr"
+	madns "github.com/multiformats/go-multiaddr-dns"
 	"github.com/quic-go/quic-go/integrationtests/tools/israce"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -53,6 +54,49 @@ func TestMakeFriends(t *testing.T) {
 	peer1 := ts.NewTestPeer(false)
 	peer2 := ts.NewTestPeer(false)
 
+	ts.makeFriends(peer2, peer1)
+}
+
+type slowBootstrapDNS struct {
+	madns.MockResolver
+	started chan context.Context
+}
+
+func (d *slowBootstrapDNS) LookupTXT(ctx context.Context, _ string) ([]string, error) {
+	select {
+	case d.started <- ctx:
+	default:
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestMakeFriendsWithSlowBootstrapDNS(t *testing.T) {
+	ts := NewTestSuite(t)
+	peer1 := ts.NewTestPeer(true)
+
+	source := &slowBootstrapDNS{started: make(chan context.Context, 1)}
+	resolver, err := madns.NewResolver(madns.WithDefaultResolver(source))
+	ts.NoError(err)
+	seed := ts.bootstrapAddrs[0]
+	peer2 := ts.NewTestPeerWithAppConfig(func(c *config.Config) {
+		// Both addresses must belong to the same node, with no other way into the DHT.
+		suffix := "/p2p/" + seed.ID.String()
+		c.P2pNode.BootstrapPeers = []string{
+			"/dnsaddr/seed.invalid" + suffix,
+			seed.Addrs[0].String() + suffix,
+		}
+	}, func(app *Application) {
+		app.p2pDNSResolver = resolver
+	})
+
+	select {
+	case lookup := <-source.started:
+		ts.Eventually(func() bool { return peer2.app.P2p.IsConnected(seed.ID) }, 5*time.Second, 10*time.Millisecond)
+		ts.NoError(lookup.Err(), "the bootstrap connection must be established while TXT is still pending")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the client did not start the bootstrap TXT lookup")
+	}
 	ts.makeFriends(peer2, peer1)
 }
 
