@@ -53,6 +53,73 @@ func TestUpstreamTimeout(t *testing.T) {
 	}
 }
 
+func TestUpstreamMismatchedQuestion(t *testing.T) {
+	for _, network := range []string{netUDP, netTCP} {
+		t.Run(network, func(t *testing.T) {
+			remote := make(chan string, 4)
+			addr := newTestUpstream(t, network, func(w dns.ResponseWriter, req *dns.Msg) {
+				remote <- w.RemoteAddr().String()
+				reply := new(dns.Msg).SetReply(req)
+				if req.Question[0].Name == "expected.invalid." {
+					reply.Question[0].Name = "other.invalid." // Same ID, different question.
+				}
+				_ = w.WriteMsg(reply)
+			})
+			r := newTestResolver(t)
+			r.ReceiveConfiguration(addr, nil, nil)
+
+			warm := exchange(t, network, r.DNSAddress(), "warm.invalid.", dns.TypeA)
+			require.Equal(t, dns.RcodeSuccess, warm.Rcode)
+			resp := exchange(t, network, r.DNSAddress(), "expected.invalid.", dns.TypeA)
+			require.Equal(t, dns.RcodeServerFailure, resp.Rcode, resp.String())
+			require.Len(t, resp.Question, 1)
+			require.Equal(t, "expected.invalid.", resp.Question[0].Name)
+			next := exchange(t, network, r.DNSAddress(), "next.invalid.", dns.TypeA)
+			require.Equal(t, dns.RcodeSuccess, next.Rcode)
+			require.Len(t, remote, 3, "a mismatch must not trigger a retry")
+			if network == netTCP {
+				first := <-remote
+				require.Equal(t, first, <-remote)
+				require.NotEqual(t, first, <-remote, "discard the mismatched connection")
+			}
+		})
+	}
+}
+
+func TestMatchesQuery(t *testing.T) {
+	req := new(dns.Msg).SetQuestion("test.invalid.", dns.TypeA)
+	for _, tc := range []struct {
+		name   string
+		change func(*dns.Msg)
+		match  bool
+	}{
+		{"case only", func(m *dns.Msg) { m.Question[0].Name = "Test.INVALID." }, true},
+		{"wrong type", func(m *dns.Msg) { m.Question[0].Qtype = dns.TypeAAAA }, false},
+		{"wrong class", func(m *dns.Msg) { m.Question[0].Qclass = dns.ClassCHAOS }, false},
+		{"query", func(m *dns.Msg) { m.Response = false }, false},
+		{"wrong opcode", func(m *dns.Msg) { m.Opcode = dns.OpcodeNotify }, false},
+		{"extra question", func(m *dns.Msg) { m.Question = append(m.Question, m.Question[0]) }, false},
+	} {
+		reply := new(dns.Msg).SetReply(req)
+		tc.change(reply)
+		require.Equal(t, tc.match, matchesQuery(req, reply), tc.name)
+	}
+
+	for _, rcode := range []int{dns.RcodeFormatError, dns.RcodeServerFailure, dns.RcodeNotImplemented, dns.RcodeRefused} {
+		reply := new(dns.Msg).SetRcode(req, rcode)
+		reply.Question[0].Name = "other.invalid."
+		require.False(t, matchesQuery(req, reply))
+		reply.Question = nil
+		require.True(t, matchesQuery(req, reply))
+	}
+	for _, rcode := range []int{dns.RcodeSuccess, dns.RcodeNameError} {
+		reply := new(dns.Msg).SetRcode(req, rcode)
+		require.True(t, matchesQuery(req, reply))
+		reply.Question = nil
+		require.False(t, matchesQuery(req, reply))
+	}
+}
+
 func TestUpstreamTCPReuse(t *testing.T) {
 	remote := make(chan string, 1)
 	addr := newTestUpstream(t, netTCP, func(w dns.ResponseWriter, req *dns.Msg) {

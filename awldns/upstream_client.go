@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -107,13 +108,35 @@ func exchangeOnConn(ctx context.Context, client *dns.Client, req *dns.Msg, conn 
 	if !stop() {
 		return nil, ctx.Err()
 	}
+	if err == nil && !matchesQuery(req, resp) {
+		err = errors.New("upstream DNS response does not match the query")
+	}
 	if err != nil {
 		_ = conn.Close()
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
+		return nil, err
 	}
-	return resp, err
+	return resp, nil
+}
+
+// ExchangeWithConnContext already checks the ID. Match the question too
+// (RFC 5452 section 9.1 and RFC 7766 section 7).
+func matchesQuery(req, resp *dns.Msg) bool {
+	if !resp.Response || resp.Opcode != req.Opcode {
+		return false
+	}
+	if len(resp.Question) == 0 && len(resp.Answer) == 0 {
+		// Some servers omit the question when reporting an error.
+		return resp.Rcode == dns.RcodeFormatError || resp.Rcode == dns.RcodeServerFailure ||
+			resp.Rcode == dns.RcodeNotImplemented || resp.Rcode == dns.RcodeRefused
+	}
+	if len(resp.Question) != 1 {
+		return false
+	}
+	want, got := req.Question[0], resp.Question[0]
+	return got.Qtype == want.Qtype && got.Qclass == want.Qclass && strings.EqualFold(got.Name, want.Name)
 }
 
 func canReuseTCP(req *dns.Msg) bool {
