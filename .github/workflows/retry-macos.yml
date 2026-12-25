@@ -1,0 +1,81 @@
+name: Retry macOS jobs
+
+on:
+  workflow_run:
+    workflows: [ Test, Manual build release ]
+    types: [ completed ]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  retry:
+    # GitHub fails the run but marks the unassigned job as cancelled.
+    # Manual retries and both test stages share the same four attempts.
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt < 4
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency: retry-macos-${{ github.event.workflow_run.id }}
+    steps:
+      # This workflow can write to Actions even for fork PRs. Read only
+      # GitHub API metadata and never check out the triggering branch.
+      - name: Retry a macOS job that never got a runner
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          WORKFLOW: ${{ github.event.workflow_run.name }}
+          EVENT: ${{ github.event.workflow_run.event }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          run="$repo/actions/runs/$RUN_ID"
+
+          # Only one macOS job can be waiting at a time: e2e depends on test.
+          # Leave the run alone if anything else failed or was cancelled.
+          candidate=$(gh api --paginate "$run/attempts/$ATTEMPT/jobs" | jq -sr '
+            [.[].jobs[] | select(.conclusion != "success" and .conclusion != "skipped")]
+            | select(length == 1) | .[0]
+            | select(.conclusion == "cancelled" and .steps == []
+                and (.runner_id // 0) == 0 and (.runner_name // "") == ""
+                and any(.labels[]; startswith("macos-")))
+            | [.id, (.check_run_url | split("/") | last)] | @tsv')
+          if [[ -z "$candidate" ]]; then
+            echo "No unassigned macOS job or another job failed."
+            exit 0
+          fi
+          read -r job_id check_id <<< "$candidate"
+
+          # The capacity notice also appears on jobs that ran and timed out.
+          reason="The job was not acquired by Runner of type hosted even after multiple attempts"
+          unassigned=$(gh api --paginate "$repo/check-runs/$check_id/annotations" |
+            jq -s --arg reason "$reason" 'any(.[][]; .annotation_level == "failure" and .message == $reason)')
+          if [[ "$unassigned" != true ]]; then
+            echo "GitHub did not report a runner acquisition failure for job $job_id."
+            exit 0
+          fi
+
+          # Forks can share branch names. Keep push and pull_request runs separate.
+          if [[ "$WORKFLOW" == Test ]]; then
+            latest=$(gh api --method GET "$repo/actions/workflows/test.yml/runs" \
+              -f branch="$BRANCH" -f event="$EVENT" -F per_page=100 |
+              jq -r '[.workflow_runs[] | select(.head_repository.full_name == env.HEAD_REPO)][0].id')
+            if [[ "$latest" != "$RUN_ID" ]]; then
+              echo "Run $RUN_ID is no longer the latest test run for this branch."
+              exit 0
+            fi
+          fi
+
+          # A manual rerun may have started while this workflow was queued.
+          current=$(gh api "$run" | jq -r 'select(.status == "completed" and .conclusion == "failure") | .run_attempt')
+          if [[ "$current" != "$ATTEMPT" ]]; then
+            echo "Run $RUN_ID has already moved on from attempt $ATTEMPT."
+            exit 0
+          fi
+          echo "Retrying macOS job $job_id in run $RUN_ID (attempt $((ATTEMPT + 1)) of 4)."
+          gh api --method POST "$repo/actions/jobs/$job_id/rerun"
