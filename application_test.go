@@ -2966,11 +2966,15 @@ func TestNetstackHandlerTunnelFilter(t *testing.T) {
 }
 
 type testDNSOSConfigurator struct {
-	configs []tsdns.OSConfig
+	configs  []tsdns.OSConfig
+	onSetDNS func()
 }
 
 func (c *testDNSOSConfigurator) SetDNS(cfg tsdns.OSConfig) error {
 	c.configs = append(c.configs, cfg)
+	if c.onSetDNS != nil {
+		c.onSetDNS()
+	}
 	return nil
 }
 
@@ -2979,6 +2983,29 @@ func (*testDNSOSConfigurator) GetBaseConfig() (tsdns.OSConfig, error) {
 	return tsdns.OSConfig{}, tsdns.ErrGetBaseConfigNotSupported
 }
 func (*testDNSOSConfigurator) Close() error { return nil }
+
+func TestDNSGatewayResetsUpstreamBeforeSetDNS(t *testing.T) {
+	t.Setenv(config.AppDataDirEnvKey, t.TempDir())
+	conf := config.NewConfigReadOnly(config.AppTypeAwl)
+	service := NewDNSService(conf, eventbus.NewBus(), t.Context(), log.Logger("test"))
+	t.Cleanup(service.Close)
+	query := gatewayDNSQuery(t, service)
+	osDNS := &testDNSOSConfigurator{}
+	service.setupSystemDNS("test", netip.MustParseAddr("127.0.0.1"), func(string, *tseventbus.Bus) (tsdns.OSConfigurator, error) {
+		return osDNS, nil
+	})
+
+	// Routes have already changed by the time the OS starts applying DNS.
+	for _, enabled := range []bool{true, false} {
+		before := query()
+		var during string
+		osDNS.onSetDNS = func() { during = query() }
+		require.NoError(t, service.ForceUpstreamDNS(enabled))
+		require.NotEmpty(t, during)
+		require.NotEqual(t, before, during)
+		require.Equal(t, during, query(), "keep the connection opened on the new route")
+	}
+}
 
 // The first DNS packet is queued before Init. The resolver must answer it
 // through the TUN, and the OS configurator must publish the same address.
@@ -3151,6 +3178,7 @@ func TestDNSPrivateDNSStrict(t *testing.T) {
 }
 
 func TestAndroidDNSUpstream(t *testing.T) {
+	t.Setenv(config.AppDataDirEnvKey, t.TempDir())
 	const localIP = "10.66.255.254"
 	const configuredUpstream = "192.0.2.53:5353"
 	startDNS := func(t *testing.T, gatewayEnabled bool) (*DNSService, *observer.ObservedLogs) {
@@ -3191,6 +3219,24 @@ func TestAndroidDNSUpstream(t *testing.T) {
 		dnsService.SetAndroidSystemDNS(nil)
 		require.Equal(t, configuredUpstream, dnsService.upstreamDNS)
 		require.Equal(t, localIP+":53", dnsService.AwlDNSAddress())
+	})
+
+	t.Run("SameServerOnNewNetwork", func(t *testing.T) {
+		conf := config.NewConfigReadOnly(config.AppTypeAwlAndroid)
+		conf.VPNGateway.ClientEnabled = true
+		service := NewDNSService(conf, eventbus.NewBus(), t.Context(), log.Logger("test"))
+		t.Cleanup(service.Close)
+		servers := []netip.Addr{netip.MustParseAddr("192.168.1.1")}
+		service.SetAndroidSystemDNS(servers)
+		query := gatewayDNSQuery(t, service)
+		before := query()
+		require.Equal(t, before, query())
+
+		// Android reports the network switch even if both routers use the same DNS.
+		service.SetAndroidSystemDNS(servers)
+		after := query()
+		require.NotEqual(t, before, after)
+		require.Equal(t, after, query())
 	})
 
 	t.Run("GatewayChanges", func(t *testing.T) {

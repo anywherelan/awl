@@ -702,7 +702,7 @@ func TestGatewayAPIRuntimeToggle(t *testing.T) {
 	skipIfVPNGatewayUnsupported(t)
 	ts := NewTestSuite(t)
 	client, exitNode, _ := setupGatewayPeers(ts)
-	queryDNS := gatewayDNSQuery(t, client.app)
+	queryDNS := gatewayDNSQuery(t, client.app.Dns)
 
 	checkClientBound := func(want bool) {
 		t.Helper()
@@ -775,7 +775,7 @@ func TestGatewayAPIRuntimeToggle(t *testing.T) {
 
 // gatewayDNSQuery keeps the upstream address fixed and reports which TCP
 // connection the server saw for each query. All sockets stay on loopback.
-func gatewayDNSQuery(t *testing.T, app *Application) func() string {
+func gatewayDNSQuery(t *testing.T, service *DNSService) func() string {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -788,11 +788,11 @@ func gatewayDNSQuery(t *testing.T, app *Application) func() string {
 	t.Cleanup(func() { _ = srv.Shutdown() })
 
 	addr := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), freeDNSHostPort(t))
-	app.Conf.Lock()
-	app.Conf.DNS.ListenAddress = addr.String()
-	app.Conf.DNS.UpstreamDNSAddress = listener.Addr().String()
-	app.Conf.Unlock()
-	_, err = app.Dns.startHostDNS()
+	service.conf.Lock()
+	service.conf.DNS.ListenAddress = addr.String()
+	service.conf.DNS.UpstreamDNSAddress = listener.Addr().String()
+	service.conf.Unlock()
+	_, err = service.startHostDNS()
 	require.NoError(t, err)
 	return func() string {
 		t.Helper()

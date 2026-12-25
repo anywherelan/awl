@@ -732,10 +732,8 @@ func (a *DNSService) checkDNSUpstream(bindAddr, queryAddr netip.AddrPort) string
 	return awldns.DefaultUpstreamDNSAddress
 }
 
-// applyOSDNSConfigLocked (re)computes the OS DNS takeover config from the
-// current state (split-DNS support, base config, forceUpstream) and pushes it
-// to the OS, then refreshes the awl resolver. Caller must hold a.mu and have a
-// non-nil dnsOsConfigurator. Safe to call repeatedly.
+// applyOSDNSConfigLocked selects the upstream before publishing the DNS
+// policy to the OS. Caller must hold a.mu and have a non-nil dnsOsConfigurator.
 func (a *DNSService) applyOSDNSConfigLocked() {
 	supportsSplitDNS := a.dnsOsConfigurator.SupportsSplitDNS()
 
@@ -755,8 +753,10 @@ func (a *DNSService) applyOSDNSConfigLocked() {
 	}
 
 	matchDomains, upstream := chooseDNSPolicy(a.forceUpstream, supportsSplitDNS, baseNameservers, a.configuredUpstream, a.systemDNSIP)
-	a.upstreamDNS = upstream
-	a.refreshDNSConfigLocked()
+	if upstream != a.upstreamDNS {
+		a.upstreamDNS = upstream
+		a.refreshDNSConfigLocked()
+	}
 
 	// TODO: consider setting SearchDomains = ["awl."] so peers resolve by bare
 	// short name (e.g. "mypeer" -> "mypeer.awl") instead of requiring the full
@@ -828,16 +828,16 @@ func (a *DNSService) ForceUpstreamDNS(enabled bool) error {
 	if a.dnsResolver == nil || a.forceUpstream == enabled {
 		return nil
 	}
-	prev := a.upstreamDNS
 	a.forceUpstream = enabled
 	if a.conf.AppType() == config.AppTypeAwlAndroid {
-		a.refreshDNSConfigLocked()
-	} else if a.dnsOsConfigurator != nil && a.isAwlDNSSetAsSystem {
-		a.applyOSDNSConfigLocked()
+		a.resetAndroidUpstreamLocked()
+		return nil
 	}
-	if a.upstreamDNS == prev {
-		// ReceiveConfiguration already resets the connection on address changes.
-		a.dnsResolver.ResetUpstream()
+
+	// Routes have already changed. Drop old sockets before any blocking OS calls.
+	a.dnsResolver.ResetUpstream()
+	if a.dnsOsConfigurator != nil && a.isAwlDNSSetAsSystem {
+		a.applyOSDNSConfigLocked()
 	}
 	return nil
 }
@@ -877,14 +877,24 @@ func (a *DNSService) SetPrivateDNSStrict(strict bool) {
 	}
 }
 
-// SetAndroidSystemDNS stores the DNS servers of Android's physical network.
+// SetAndroidSystemDNS also signals a change of physical network, even when
+// the new network advertises the same DNS servers.
 func (a *DNSService) SetAndroidSystemDNS(servers []netip.Addr) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
 	a.androidSystemDNS = slices.Clone(servers)
 	if a.dnsResolver != nil {
-		a.refreshDNSConfigLocked()
+		a.resetAndroidUpstreamLocked()
+	}
+}
+
+func (a *DNSService) resetAndroidUpstreamLocked() {
+	prev := a.upstreamDNS
+	a.refreshDNSConfigLocked()
+	if a.upstreamDNS == prev {
+		// ReceiveConfiguration already replaces the client when the address changes.
+		a.dnsResolver.ResetUpstream()
 	}
 }
 

@@ -53,6 +53,30 @@ func TestUpstreamTimeout(t *testing.T) {
 	}
 }
 
+func TestUpstreamReplyAfterTwoSeconds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := newUpstreamClient("test", upstreamTimeout)
+		defer client.close()
+		conn, peer := net.Pipe()
+		client.putTCP(&dns.Conn{Conn: conn})
+		server := &dns.Conn{Conn: peer}
+		defer server.Close()
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := client.exchange(netTCP, new(dns.Msg).SetQuestion("slow.invalid.", dns.TypeA))
+			done <- err
+		}()
+		req, err := server.ReadMsg()
+		require.NoError(t, err)
+		// miekg/dns defaults to a two-second read timeout even with a longer context deadline.
+		time.Sleep(2600 * time.Millisecond)
+		err = server.WriteMsg(new(dns.Msg).SetReply(req))
+		require.NoError(t, <-done)
+		require.NoError(t, err)
+	})
+}
+
 func TestUpstreamMismatchedQuestion(t *testing.T) {
 	for _, network := range []string{netUDP, netTCP} {
 		t.Run(network, func(t *testing.T) {

@@ -301,22 +301,17 @@ func SetPrivateDNSStrict(strict bool) {
 	}
 }
 
-// NotifyNetworkChanged drops old DNS connections and retries known and
-// bootstrap peers after Android switches networks or regains connectivity.
+// NotifyNetworkChanged retries known and bootstrap peers after Android
+// switches networks or regains connectivity. SetSystemDNS already updated DNS.
 func NotifyNetworkChanged() {
-	if globalApp == nil {
-		return
-	}
-	if globalApp.Dns != nil {
-		globalApp.Dns.NotifyNetworkChanged()
-	}
-	if globalApp.P2p != nil {
+	if globalApp != nil && globalApp.P2p != nil {
 		globalApp.P2p.NotifyNetworkChanged()
 	}
 }
 
 // SetSystemDNS reports the comma-separated DNS server IPs of Android's physical
-// network. Pass an empty string when the list is unavailable.
+// network. Call on every network switch, even if the list is unchanged.
+// Pass an empty string when the list is unavailable.
 func SetSystemDNS(dnsServers string) {
 	if globalApp != nil && globalApp.Dns != nil {
 		globalApp.Dns.SetAndroidSystemDNS(parseSystemDNS(dnsServers))
