@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -41,6 +42,7 @@ import (
 	"github.com/anywherelan/awl/awldns"
 	"github.com/anywherelan/awl/config"
 	"github.com/anywherelan/awl/entity"
+	"github.com/anywherelan/awl/p2p"
 	"github.com/anywherelan/awl/protocol"
 	"github.com/anywherelan/awl/service"
 	"github.com/anywherelan/awl/vpn"
@@ -54,6 +56,101 @@ func TestMakeFriends(t *testing.T) {
 	peer2 := ts.NewTestPeer(false)
 
 	ts.makeFriends(peer2, peer1)
+}
+
+func TestMakeFriendsWithSlowBootstrapDNS(t *testing.T) {
+	ts := NewTestSuite(t)
+	peer1 := ts.NewTestPeer(true)
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	ts.NoError(err)
+	t.Cleanup(func() { listener.Close() })
+	started := make(chan struct{})
+	closed := make(chan struct{})
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		defer close(closed)
+		d := dns.Conn{Conn: conn}
+		if _, err := d.ReadMsg(); err == nil {
+			close(started)
+			// Withhold the reply until the client closes the socket.
+			_, _ = d.ReadMsg()
+		}
+	}()
+	seed := ts.bootstrapAddrs[0]
+	peer2 := ts.NewTestPeerWithAppConfig(func(c *config.Config) {
+		// Both addresses must belong to the same node, with no other way into the DHT.
+		suffix := "/p2p/" + seed.ID.String()
+		c.P2pNode.BootstrapPeers = []string{
+			"/dnsaddr/seed.invalid" + suffix,
+			seed.Addrs[0].String() + suffix,
+		}
+	}, func(app *Application) {
+		app.p2pDNSServers = []p2p.DNSServer{{Address: listener.Addr().String()}}
+	})
+
+	select {
+	case <-started:
+		ts.Eventually(func() bool { return peer2.app.P2p.IsConnected(seed.ID) }, 5*time.Second, 10*time.Millisecond)
+		select {
+		case <-closed:
+			t.Fatal("the bootstrap connection must be established while TXT is still pending")
+		default:
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the client did not start the bootstrap TXT lookup")
+	}
+	ts.makeFriends(peer2, peer1)
+}
+
+func TestMakeFriendsWithDNSOnlyBootstrap(t *testing.T) {
+	ts := NewTestSuite(t)
+	peer1 := ts.NewTestPeer(true)
+	seed := ts.bootstrapAddrs[0]
+	// Both names exist only on this server. The peer needs TXT and A
+	// before it can make its first connection to the DHT.
+	records := make([]dns.RR, len(seed.Addrs))
+	for i, addr := range seed.Addrs {
+		name := strings.Replace(addr.String(), "/ip4/127.0.0.1", "/dns4/host.invalid", 1)
+		ts.Contains(name, "/dns4/host.invalid")
+		records[i] = &dns.TXT{
+			Hdr: dns.RR_Header{Name: "_dnsaddr.seed.invalid.", Rrtype: dns.TypeTXT, Class: dns.ClassINET},
+			Txt: []string{"dnsaddr=" + name + "/p2p/" + seed.ID.String()},
+		}
+	}
+	ts.Len(records, 2)
+	var lookups atomic.Int32
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	ts.NoError(err)
+	srv := &dns.Server{Listener: listener, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		q := req.Question[0]
+		header := dns.RR_Header{Name: q.Name, Rrtype: q.Qtype, Class: dns.ClassINET}
+		reply := new(dns.Msg).SetReply(req)
+		switch {
+		case q.Name == "_dnsaddr.seed.invalid." && q.Qtype == dns.TypeTXT:
+			reply.Answer = records
+		case q.Name == "host.invalid." && q.Qtype == dns.TypeA:
+			lookups.Add(1)
+			reply.Answer = []dns.RR{&dns.A{Hdr: header, A: net.IPv4(127, 0, 0, 1)}}
+		default:
+			t.Errorf("unexpected peer DNS question %v", q)
+		}
+		_ = w.WriteMsg(reply)
+	})}
+	go func() { _ = srv.ActivateAndServe() }()
+	t.Cleanup(func() { _ = srv.Shutdown() })
+	peer2 := ts.NewTestPeerWithAppConfig(func(c *config.Config) {
+		c.P2pNode.BootstrapPeers = []string{"/dnsaddr/seed.invalid/p2p/" + seed.ID.String()}
+	}, func(app *Application) {
+		app.p2pDNSServers = []p2p.DNSServer{{Address: listener.Addr().String()}}
+	})
+	ts.Eventually(func() bool { return peer2.app.P2p.IsConnected(seed.ID) }, 5*time.Second, 10*time.Millisecond)
+	ts.makeFriends(peer2, peer1)
+	ts.EqualValues(1, lookups.Load(), "TCP and QUIC should share one A lookup")
 }
 
 func TestRemovePeer(t *testing.T) {
@@ -2881,11 +2978,15 @@ func TestNetstackHandlerTunnelFilter(t *testing.T) {
 }
 
 type testDNSOSConfigurator struct {
-	configs []tsdns.OSConfig
+	configs  []tsdns.OSConfig
+	onSetDNS func()
 }
 
 func (c *testDNSOSConfigurator) SetDNS(cfg tsdns.OSConfig) error {
 	c.configs = append(c.configs, cfg)
+	if c.onSetDNS != nil {
+		c.onSetDNS()
+	}
 	return nil
 }
 
@@ -2894,6 +2995,29 @@ func (*testDNSOSConfigurator) GetBaseConfig() (tsdns.OSConfig, error) {
 	return tsdns.OSConfig{}, tsdns.ErrGetBaseConfigNotSupported
 }
 func (*testDNSOSConfigurator) Close() error { return nil }
+
+func TestDNSGatewayResetsUpstreamBeforeSetDNS(t *testing.T) {
+	t.Setenv(config.AppDataDirEnvKey, t.TempDir())
+	conf := config.NewConfigReadOnly(config.AppTypeAwl)
+	service := NewDNSService(conf, eventbus.NewBus(), t.Context(), log.Logger("test"))
+	t.Cleanup(service.Close)
+	query := gatewayDNSQuery(t, service)
+	osDNS := &testDNSOSConfigurator{}
+	service.setupSystemDNS("test", netip.MustParseAddr("127.0.0.1"), func(string, *tseventbus.Bus) (tsdns.OSConfigurator, error) {
+		return osDNS, nil
+	})
+
+	// Routes have already changed by the time the OS starts applying DNS.
+	for _, enabled := range []bool{true, false} {
+		before := query()
+		var during string
+		osDNS.onSetDNS = func() { during = query() }
+		require.NoError(t, service.ForceUpstreamDNS(enabled))
+		require.NotEmpty(t, during)
+		require.NotEqual(t, before, during)
+		require.Equal(t, during, query(), "keep the connection opened on the new route")
+	}
+}
 
 // The first DNS packet is queued before Init. The resolver must answer it
 // through the TUN, and the OS configurator must publish the same address.
@@ -3066,6 +3190,7 @@ func TestDNSPrivateDNSStrict(t *testing.T) {
 }
 
 func TestAndroidDNSUpstream(t *testing.T) {
+	t.Setenv(config.AppDataDirEnvKey, t.TempDir())
 	const localIP = "10.66.255.254"
 	const configuredUpstream = "192.0.2.53:5353"
 	startDNS := func(t *testing.T, gatewayEnabled bool) (*DNSService, *observer.ObservedLogs) {
@@ -3106,6 +3231,24 @@ func TestAndroidDNSUpstream(t *testing.T) {
 		dnsService.SetAndroidSystemDNS(nil)
 		require.Equal(t, configuredUpstream, dnsService.upstreamDNS)
 		require.Equal(t, localIP+":53", dnsService.AwlDNSAddress())
+	})
+
+	t.Run("SameServerOnNewNetwork", func(t *testing.T) {
+		conf := config.NewConfigReadOnly(config.AppTypeAwlAndroid)
+		conf.VPNGateway.ClientEnabled = true
+		service := NewDNSService(conf, eventbus.NewBus(), t.Context(), log.Logger("test"))
+		t.Cleanup(service.Close)
+		servers := []netip.Addr{netip.MustParseAddr("192.168.1.1")}
+		service.SetAndroidSystemDNS(servers)
+		query := gatewayDNSQuery(t, service)
+		before := query()
+		require.Equal(t, before, query())
+
+		// Android reports the network switch even if both routers use the same DNS.
+		service.SetAndroidSystemDNS(servers)
+		after := query()
+		require.NotEqual(t, before, after)
+		require.Equal(t, after, query())
 	})
 
 	t.Run("GatewayChanges", func(t *testing.T) {

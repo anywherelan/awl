@@ -27,18 +27,19 @@ import (
 	ds "github.com/ipfs/go-datastore"
 	dssync "github.com/ipfs/go-datastore/sync"
 	"github.com/ipfs/go-log/v2"
-	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p-kad-dht"
+	"github.com/prometheus/client_golang/prometheus"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"golang.zx2c4.com/wireguard/tun"
+
+	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 	libp2pProtocol "github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/libp2p/go-libp2p/p2p/host/eventbus"
 	"github.com/libp2p/go-libp2p/p2p/host/peerstore/pstoremem"
 	rcmgr "github.com/libp2p/go-libp2p/p2p/host/resource-manager"
-	"github.com/prometheus/client_golang/prometheus"
-	"go.uber.org/zap"
-	"go.uber.org/zap/zapcore"
-	"golang.zx2c4.com/wireguard/tun"
 
 	"github.com/anywherelan/awl/api"
 	"github.com/anywherelan/awl/awldns"
@@ -78,6 +79,7 @@ type Application struct {
 	// For tests only:
 	ExtraLibp2pOpts          []libp2p.Option
 	AllowEmptyBootstrapPeers bool
+	p2pDNSServers            []p2p.DNSServer
 	newDNSOSConfigurator     func(string, *tseventbus.Bus) (dns.OSConfigurator, error)
 
 	ctx        context.Context
@@ -505,16 +507,19 @@ func (a *Application) makeP2pHostConfig() p2p.HostConfig {
 		dhtMode = dht.ModeClient
 	}
 
+	bootstrapPeers := a.Conf.GetBootstrapPeers()
+	resolver := p2p.NewDNSResolver(a.ctx, peerstore, bootstrapPeers, &net.Dialer{Control: socketControl}, a.p2pDNSServers...)
 	return p2p.HostConfig{
 		PrivKeyBytes:             a.Conf.PrivKey(),
 		ListenAddrs:              a.Conf.GetListenAddresses(),
 		UserAgent:                config.UserAgent,
-		BootstrapPeers:           a.Conf.GetBootstrapPeers(),
+		BootstrapPeers:           bootstrapPeers,
 		AllowEmptyBootstrapPeers: a.AllowEmptyBootstrapPeers,
 		EnableAutoRelay:          true,
 		SocketControlFunc:        socketControl,
 		VPNPrefixes:              a.vpnPrefixes(),
 		Libp2pOpts: append([]libp2p.Option{
+			libp2p.MultiaddrResolver(resolver),
 			libp2p.EnableRelay(),
 			libp2p.EnableAutoNATv2(),
 			libp2p.ResourceManager(mgr),
@@ -727,10 +732,8 @@ func (a *DNSService) checkDNSUpstream(bindAddr, queryAddr netip.AddrPort) string
 	return awldns.DefaultUpstreamDNSAddress
 }
 
-// applyOSDNSConfigLocked (re)computes the OS DNS takeover config from the
-// current state (split-DNS support, base config, forceUpstream) and pushes it
-// to the OS, then refreshes the awl resolver. Caller must hold a.mu and have a
-// non-nil dnsOsConfigurator. Safe to call repeatedly.
+// applyOSDNSConfigLocked selects the upstream before publishing the DNS
+// policy to the OS. Caller must hold a.mu and have a non-nil dnsOsConfigurator.
 func (a *DNSService) applyOSDNSConfigLocked() {
 	supportsSplitDNS := a.dnsOsConfigurator.SupportsSplitDNS()
 
@@ -750,8 +753,10 @@ func (a *DNSService) applyOSDNSConfigLocked() {
 	}
 
 	matchDomains, upstream := chooseDNSPolicy(a.forceUpstream, supportsSplitDNS, baseNameservers, a.configuredUpstream, a.systemDNSIP)
-	a.upstreamDNS = upstream
-	a.refreshDNSConfigLocked()
+	if upstream != a.upstreamDNS {
+		a.upstreamDNS = upstream
+		a.refreshDNSConfigLocked()
+	}
 
 	// TODO: consider setting SearchDomains = ["awl."] so peers resolve by bare
 	// short name (e.g. "mypeer" -> "mypeer.awl") instead of requiring the full
@@ -823,17 +828,28 @@ func (a *DNSService) ForceUpstreamDNS(enabled bool) error {
 	if a.dnsResolver == nil || a.forceUpstream == enabled {
 		return nil
 	}
-	android := a.conf.AppType() == config.AppTypeAwlAndroid
-	if !android && (a.dnsOsConfigurator == nil || !a.isAwlDNSSetAsSystem) {
+	a.forceUpstream = enabled
+	if a.conf.AppType() == config.AppTypeAwlAndroid {
+		a.resetAndroidUpstreamLocked()
 		return nil
 	}
-	a.forceUpstream = enabled
-	if android {
-		a.refreshDNSConfigLocked()
-	} else {
+
+	// Routes have already changed. Drop old sockets before any blocking OS calls.
+	a.dnsResolver.ResetUpstream()
+	if a.dnsOsConfigurator != nil && a.isAwlDNSSetAsSystem {
 		a.applyOSDNSConfigLocked()
 	}
 	return nil
+}
+
+// NotifyNetworkChanged drops DNS connections after a change of network,
+// exit node or TUN that leaves the DNS policy unchanged.
+func (a *DNSService) NotifyNetworkChanged() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.dnsResolver != nil {
+		a.dnsResolver.ResetUpstream()
+	}
 }
 
 // SetPrivateDNSStrict updates the system DNS status after Android installs its VPN interface.
@@ -861,14 +877,24 @@ func (a *DNSService) SetPrivateDNSStrict(strict bool) {
 	}
 }
 
-// SetAndroidSystemDNS stores the DNS servers of Android's physical network.
+// SetAndroidSystemDNS also signals a change of physical network, even when
+// the new network advertises the same DNS servers.
 func (a *DNSService) SetAndroidSystemDNS(servers []netip.Addr) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
 	a.androidSystemDNS = slices.Clone(servers)
 	if a.dnsResolver != nil {
-		a.refreshDNSConfigLocked()
+		a.resetAndroidUpstreamLocked()
+	}
+}
+
+func (a *DNSService) resetAndroidUpstreamLocked() {
+	prev := a.upstreamDNS
+	a.refreshDNSConfigLocked()
+	if a.upstreamDNS == prev {
+		// ReceiveConfiguration already replaces the client when the address changes.
+		a.dnsResolver.ResetUpstream()
 	}
 }
 

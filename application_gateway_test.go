@@ -3,9 +3,13 @@ package awl
 import (
 	"context"
 	"maps"
+	"net"
 	"net/netip"
 	"testing"
 	"time"
+
+	"github.com/miekg/dns"
+	"github.com/stretchr/testify/require"
 
 	"github.com/anywherelan/awl/config"
 	"github.com/anywherelan/awl/entity"
@@ -698,6 +702,7 @@ func TestGatewayAPIRuntimeToggle(t *testing.T) {
 	skipIfVPNGatewayUnsupported(t)
 	ts := NewTestSuite(t)
 	client, exitNode, _ := setupGatewayPeers(ts)
+	queryDNS := gatewayDNSQuery(t, client.app.Dns)
 
 	checkClientBound := func(want bool) {
 		t.Helper()
@@ -708,8 +713,13 @@ func TestGatewayAPIRuntimeToggle(t *testing.T) {
 	// through the API — at this point routes are NOT applied yet.
 	checkClientBound(false)
 
+	// At startup the saved DNS policy can be applied before client routes.
+	ts.NoError(client.app.Dns.ForceUpstreamDNS(true))
+	direct := queryDNS()
 	ts.NoError(client.api.EnableVPNGatewayClient(exitNode.PeerID()))
 	checkClientBound(true)
+	viaGateway := queryDNS()
+	ts.NotEqual(direct, viaGateway)
 
 	// Idempotent: a second enable with the same peer must not double-apply —
 	// the OS-level install count must not grow.
@@ -717,12 +727,17 @@ func TestGatewayAPIRuntimeToggle(t *testing.T) {
 	enablesBefore := netManager.ClientEnables()
 	ts.NoError(client.api.EnableVPNGatewayClient(exitNode.PeerID()))
 	ts.Equal(enablesBefore, netManager.ClientEnables(), "routes must be reused on re-enable with same peer")
+	ts.Equal(viaGateway, queryDNS(), "the DNS path did not change")
 	client.app.Conf.RLock()
 	ts.Equal(exitNode.PeerID(), client.app.Conf.VPNGateway.GatewayPeerID, "config still points to original peer")
 	client.app.Conf.RUnlock()
 
 	ts.NoError(client.api.DisableVPNGatewayClient())
 	checkClientBound(false)
+	direct = queryDNS()
+	ts.NotEqual(viaGateway, direct)
+	ts.NoError(client.api.DisableVPNGatewayClient())
+	ts.Equal(direct, queryDNS(), "disabling an inactive gateway should preserve DNS connections")
 	client.app.Conf.RLock()
 	ts.False(client.app.Conf.VPNGateway.ClientEnabled)
 	client.app.Conf.RUnlock()
@@ -730,6 +745,7 @@ func TestGatewayAPIRuntimeToggle(t *testing.T) {
 	// Re-enable works on the same Application instance.
 	ts.NoError(client.api.EnableVPNGatewayClient(exitNode.PeerID()))
 	checkClientBound(true)
+	ts.NotEqual(direct, queryDNS())
 
 	// Atomic switch to a second exit node: spin up a third peer, register
 	// it as a valid exit node for the client, then call EnableGateway with
@@ -744,15 +760,53 @@ func TestGatewayAPIRuntimeToggle(t *testing.T) {
 
 	grantExitNodePermission(ts, exitNode2, client)
 
+	beforeSwitch := queryDNS()
 	enablesPreSwitch := netManager.ClientEnables()
 	ts.NoError(client.api.EnableVPNGatewayClient(exitNode2.PeerID()))
 	ts.Equal(enablesPreSwitch, netManager.ClientEnables(), "atomic switch must not reinstall routes")
+	afterSwitch := queryDNS()
+	ts.NotEqual(beforeSwitch, afterSwitch, "the same DNS server now goes through a different exit node")
+	client.app.Dns.NotifyNetworkChanged()
+	ts.NotEqual(afterSwitch, queryDNS(), "the network changed without changing the DNS server")
 	client.app.Conf.RLock()
 	ts.Equal(exitNode2.PeerID(), client.app.Conf.VPNGateway.GatewayPeerID, "config must point to new exit node")
 	client.app.Conf.RUnlock()
 }
 
+// gatewayDNSQuery keeps the upstream address fixed and reports which TCP
+// connection the server saw for each query. All sockets stay on loopback.
+func gatewayDNSQuery(t *testing.T, service *DNSService) func() string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	remote := make(chan string, 1)
+	srv := &dns.Server{Listener: listener, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, m *dns.Msg) {
+		remote <- w.RemoteAddr().String()
+		_ = w.WriteMsg(new(dns.Msg).SetReply(m))
+	})}
+	go func() { _ = srv.ActivateAndServe() }()
+	t.Cleanup(func() { _ = srv.Shutdown() })
+
+	addr := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), freeDNSHostPort(t))
+	service.conf.Lock()
+	service.conf.DNS.ListenAddress = addr.String()
+	service.conf.DNS.UpstreamDNSAddress = listener.Addr().String()
+	service.conf.Unlock()
+	_, err = service.startHostDNS()
+	require.NoError(t, err)
+	return func() string {
+		t.Helper()
+		req := new(dns.Msg).SetQuestion("gateway.invalid.", dns.TypeA)
+		reply, _, err := (&dns.Client{Net: "tcp"}).Exchange(req, addr.String())
+		require.NoError(t, err)
+		require.Equal(t, dns.RcodeSuccess, reply.Rcode)
+		return <-remote
+	}
+}
+
 type gatewayDNSHook func(enabled bool)
+
+func (gatewayDNSHook) NotifyNetworkChanged() {}
 
 func (hook gatewayDNSHook) ForceUpstreamDNS(enabled bool) error {
 	hook(enabled)

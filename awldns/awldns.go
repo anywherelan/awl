@@ -1,11 +1,14 @@
 package awldns
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -35,10 +38,10 @@ const (
 type Resolver struct {
 	udpServer *dns.Server
 	tcpServer *dns.Server
-	udpClient *dns.Client
-	tcpClient *dns.Client
-	cfg       atomic.Pointer[config]
 	logger    *log.ZapEventLogger
+
+	mu  sync.Mutex             // serializes configuration changes and Close
+	cfg atomic.Pointer[config] // nil after Close
 
 	udpServerWorking atomic.Bool
 	tcpServerWorking atomic.Bool
@@ -47,7 +50,7 @@ type Resolver struct {
 }
 
 type config struct {
-	upstreamDNS     string
+	upstream        *upstreamClient
 	directMapping   map[string]netip.Addr
 	directMappingV6 map[string]netip.Addr
 	reverseMapping  map[netip.Addr]string
@@ -75,13 +78,7 @@ func NewResolverFromListeners(udpConn net.PacketConn, tcpListener net.Listener, 
 
 func newResolver(dnsAddress string) *Resolver {
 	r := &Resolver{
-		logger: log.Logger("awl/dns"),
-		udpClient: &dns.Client{
-			Net: netUDP,
-		},
-		tcpClient: &dns.Client{
-			Net: netTCP,
-		},
+		logger:     log.Logger("awl/dns"),
 		dnsAddress: dnsAddress,
 	}
 	r.cfg.Store(&config{})
@@ -127,14 +124,43 @@ func (r *Resolver) startServer(server *dns.Server, network string, working *atom
 // suffix.
 func (r *Resolver) ReceiveConfiguration(upstreamDNS string, namesMapping, namesMappingV6 map[string]netip.Addr) {
 	cfg := config{
-		upstreamDNS:     upstreamDNS,
 		directMapping:   make(map[string]netip.Addr, len(namesMapping)),
 		directMappingV6: make(map[string]netip.Addr, len(namesMappingV6)),
 		reverseMapping:  make(map[netip.Addr]string, len(namesMapping)+len(namesMappingV6)),
 	}
 	cfg.addNames(r.logger, cfg.directMapping, namesMapping)
 	cfg.addNames(r.logger, cfg.directMappingV6, namesMappingV6)
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	prev := r.cfg.Load()
+	if prev == nil {
+		return
+	}
+	if prev.upstream != nil && prev.upstream.addr == upstreamDNS {
+		cfg.upstream = prev.upstream
+	} else if upstreamDNS != "" {
+		cfg.upstream = newUpstreamClient(upstreamDNS, upstreamTimeout)
+	}
 	r.cfg.Store(&cfg)
+	if prev.upstream != nil && prev.upstream != cfg.upstream {
+		prev.upstream.close()
+	}
+}
+
+// ResetUpstream drops connections and pending queries when the route changes
+// even if the DNS server address stays the same.
+func (r *Resolver) ResetUpstream() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cfg := r.loadConfig()
+	prev := cfg.upstream
+	if prev == nil {
+		return
+	}
+	cfg.upstream = newUpstreamClient(prev.addr, upstreamTimeout)
+	r.cfg.Store(&cfg)
+	prev.close()
 }
 
 // addNames adds names to direct and to the reverse mapping, in their ASCII
@@ -165,6 +191,16 @@ func (r *Resolver) DNSAddress() string {
 }
 
 func (r *Resolver) Close() {
+	r.mu.Lock()
+	cfg := r.cfg.Swap(nil)
+	r.mu.Unlock()
+	if cfg == nil {
+		return
+	}
+	if cfg.upstream != nil {
+		cfg.upstream.close()
+	}
+
 	err := r.udpServer.Shutdown()
 	if err != nil {
 		r.logger.Warnf("shutdown udp server: %v", err)
@@ -270,21 +306,23 @@ func (r *Resolver) dnsProxyHandler(resp dns.ResponseWriter, req *dns.Msg) {
 		metrics.DNSQueryDurationSeconds.WithLabelValues("proxy").Observe(time.Since(start).Seconds())
 	}()
 
-	cfg := r.loadConfig()
-
-	dnsClient := r.udpClient
+	upstream := r.loadConfig().upstream
+	if upstream == nil {
+		_ = resp.WriteMsg(new(dns.Msg).SetRcode(req, dns.RcodeServerFailure))
+		return
+	}
+	network := netUDP
 	if _, ok := resp.RemoteAddr().(*net.TCPAddr); ok {
-		dnsClient = r.tcpClient
+		network = netTCP
 	}
 
-	upstreamResp, _, err := dnsClient.Exchange(req, cfg.upstreamDNS)
+	upstreamResp, err := upstream.exchange(network, req)
 	if err != nil {
-		metrics.DNSQueryErrorsTotal.Inc()
-		r.logger.Warnf("forward %s to upstream dns %s over %s: %v", describeQuery(req), cfg.upstreamDNS, dnsClient.Net, err)
-		m := new(dns.Msg)
-		m.SetRcode(req, dns.RcodeServerFailure)
-		_ = resp.WriteMsg(m)
-		return
+		if !errors.Is(err, context.Canceled) {
+			metrics.DNSQueryErrorsTotal.Inc()
+			r.logger.Warnf("forward %s to upstream dns %s over %s: %v", describeQuery(req), upstream.addr, network, err)
+		}
+		upstreamResp = new(dns.Msg).SetRcode(req, dns.RcodeServerFailure)
 	}
 
 	_ = resp.WriteMsg(upstreamResp)

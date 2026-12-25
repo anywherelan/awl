@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/ipfs/go-log/v2"
+
 	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/anywherelan/awl/config"
@@ -23,6 +24,8 @@ type DNSReconfigurer interface {
 	// ForceUpstreamDNS selects the configured upstream in gateway mode and
 	// restores the normal DNS policy when the client is disabled.
 	ForceUpstreamDNS(enabled bool) error
+	// NotifyNetworkChanged drops connections that used the previous route.
+	NotifyNetworkChanged()
 }
 
 // NetManager is the slice of *netstate.Manager the gateway service needs: the
@@ -200,8 +203,11 @@ func (g *VPNGateway) bindClient(gatewayPeerID peer.ID) error {
 	if err := g.tunnel.SetVPNGatewayPeer(gatewayPeerID); err != nil {
 		return err
 	}
-	if err := g.applyClient(); err != nil {
+	if err := g.applyClient(prevPeerID != gatewayPeerID.String()); err != nil {
 		g.tunnel.ClearVPNGatewayPeer()
+		if prevPeerID != "" {
+			g.restoreDNS()
+		}
 		return err
 	}
 
@@ -432,8 +438,8 @@ func (g *VPNGateway) teardownServer() {
 // Tunnel must already be bound to the gateway peer (Tunnel.SetVPNGatewayPeer)
 // before calling this — applyClient reads the gateway peer ID from the config
 // only to check that it is set and valid. The caller holds g.mu. If routes are
-// already installed, they are reused.
-func (g *VPNGateway) applyClient() error {
+// already installed, only a change of exit node needs to reach DNS.
+func (g *VPNGateway) applyClient(peerChanged bool) error {
 	if err := VPNGatewayClientSupported(); err != nil {
 		return err
 	}
@@ -452,6 +458,9 @@ func (g *VPNGateway) applyClient() error {
 	}
 
 	if g.netManager.ClientRoutesActive() {
+		if peerChanged && g.dns != nil {
+			g.dns.NotifyNetworkChanged()
+		}
 		return nil
 	}
 
@@ -469,6 +478,11 @@ func (g *VPNGateway) applyClient() error {
 	// connectivity, so we log it but do not fail EnableClient. On Android this
 	// selects the configured upstream before VpnService replaces the TUN.
 	if g.dns != nil {
+		// On startup the saved peer and DNS policy can already be selected
+		// while connections opened before route installation are still direct.
+		if !peerChanged {
+			g.dns.NotifyNetworkChanged()
+		}
 		if err := g.dns.ForceUpstreamDNS(true); err != nil {
 			g.logger.Errorf("force upstream DNS on gateway client enable (continuing, DNS may leak): %v", err)
 		}
@@ -498,6 +512,10 @@ func (g *VPNGateway) teardownClient(clearPeer bool) {
 
 	// Android may still have the old default route. After the peer is cleared,
 	// packets sent to a network DNS server through that route are dropped.
+	g.restoreDNS()
+}
+
+func (g *VPNGateway) restoreDNS() {
 	if g.dns != nil {
 		if err := g.dns.ForceUpstreamDNS(false); err != nil {
 			g.logger.Errorf("restore DNS on gateway client teardown: %v", err)

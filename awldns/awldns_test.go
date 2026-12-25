@@ -32,7 +32,7 @@ var (
 )
 
 func TestDNS(t *testing.T) {
-	addr := newTestResolver(t)
+	addr := newTestResolver(t).DNSAddress()
 
 	cases := []struct {
 		name  string
@@ -89,6 +89,53 @@ func TestDNS(t *testing.T) {
 	}
 }
 
+func TestCloseDuringUpstreamQuery(t *testing.T) {
+	for _, network := range []string{netUDP, netTCP} {
+		t.Run(network, func(t *testing.T) {
+			received := make(chan struct{})
+			upstream := newTestUpstream(t, network, func(dns.ResponseWriter, *dns.Msg) {
+				close(received)
+			})
+			r := newTestResolver(t)
+			r.ReceiveConfiguration(upstream, nil, nil)
+
+			sendTestQuery(t, network, r.DNSAddress(), "silent.invalid.")
+			select {
+			case <-received:
+			case <-time.After(2 * time.Second):
+				t.Fatal("upstream did not receive the query")
+			}
+
+			start := time.Now()
+			r.Close()
+			require.Less(t, time.Since(start), time.Second)
+		})
+	}
+}
+
+func newTestUpstream(t *testing.T, network string, handler dns.HandlerFunc) string {
+	t.Helper()
+	ready := make(chan struct{})
+	srv := &dns.Server{
+		Net:               network,
+		Addr:              "127.0.0.1:0",
+		Handler:           handler,
+		NotifyStartedFunc: func() { close(ready) },
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- srv.ListenAndServe() }()
+	select {
+	case <-ready:
+	case err := <-stopped:
+		t.Fatalf("start upstream: %v", err)
+	}
+	t.Cleanup(func() { require.NoError(t, srv.Shutdown()) })
+	if network == netTCP {
+		return srv.Listener.Addr().String()
+	}
+	return srv.PacketConn.LocalAddr().String()
+}
+
 func TestPTRNameToAddr(t *testing.T) {
 	v6 := reverseName(t, "fd00:66::abc")
 	cases := []struct {
@@ -128,11 +175,7 @@ func TestResolverFromListeners(t *testing.T) {
 	const dnsAddress = "10.66.255.254:53"
 	resolver, err := NewResolverFromListeners(udpConn, tcpListener, dnsAddress)
 	a.NoError(err)
-	t.Cleanup(func() {
-		if resolver.DNSAddress() != "" {
-			resolver.Close()
-		}
-	})
+	t.Cleanup(resolver.Close)
 
 	resolver.ReceiveConfiguration("", testNames, nil)
 	a.Equal(dnsAddress, resolver.DNSAddress())
@@ -152,8 +195,8 @@ func TestResolverFromListeners(t *testing.T) {
 }
 
 // newTestResolver starts a resolver serving testNames and testNamesV6 on a
-// free local port and returns its address once it serves.
-func newTestResolver(t *testing.T) string {
+// free local port.
+func newTestResolver(t *testing.T) *Resolver {
 	t.Helper()
 	udpConn, tcpListener := listenOnFreePort(t)
 	addr := tcpListener.Addr().String()
@@ -161,7 +204,7 @@ func newTestResolver(t *testing.T) string {
 	require.NoError(t, err)
 	t.Cleanup(resolver.Close)
 	resolver.ReceiveConfiguration("", testNames, testNamesV6)
-	return addr
+	return resolver
 }
 
 // exchange sends a query for name to the DNS server at addr over network.

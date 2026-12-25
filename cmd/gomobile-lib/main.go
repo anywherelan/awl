@@ -183,6 +183,9 @@ func UpdateTunDevice(tunFD int32) error {
 		logger.Errorf("Swap TUN device to fd %d: %v", tunFD, err)
 		return err
 	}
+	if globalApp.Dns != nil {
+		globalApp.Dns.NotifyNetworkChanged()
+	}
 	logger.Infof("Swapped TUN device to fd %d, VPN gateway client: %v", tunFD, gatewayClientEnabled())
 	return nil
 }
@@ -298,8 +301,8 @@ func SetPrivateDNSStrict(strict bool) {
 	}
 }
 
-// NotifyNetworkChanged tells the running backend to retry known and bootstrap
-// peers after Android switches networks or regains connectivity.
+// NotifyNetworkChanged retries known and bootstrap peers after Android
+// switches networks or regains connectivity. SetSystemDNS already updated DNS.
 func NotifyNetworkChanged() {
 	if globalApp != nil && globalApp.P2p != nil {
 		globalApp.P2p.NotifyNetworkChanged()
@@ -307,7 +310,8 @@ func NotifyNetworkChanged() {
 }
 
 // SetSystemDNS reports the comma-separated DNS server IPs of Android's physical
-// network. Pass an empty string when the list is unavailable.
+// network. Call on every network switch, even if the list is unchanged.
+// Pass an empty string when the list is unavailable.
 func SetSystemDNS(dnsServers string) {
 	if globalApp != nil && globalApp.Dns != nil {
 		globalApp.Dns.SetAndroidSystemDNS(parseSystemDNS(dnsServers))
