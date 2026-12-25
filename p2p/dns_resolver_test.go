@@ -26,12 +26,16 @@ import (
 )
 
 type testDNS struct {
-	madns.MockResolver
-	lookup func(context.Context, string) ([]string, error)
+	lookup   func(context.Context, string) ([]string, error)
+	lookupIP func(context.Context, string) ([]net.IPAddr, error)
 }
 
 func (d testDNS) LookupTXT(ctx context.Context, name string) ([]string, error) {
 	return d.lookup(ctx, name)
+}
+
+func (d testDNS) LookupIPAddr(ctx context.Context, name string) ([]net.IPAddr, error) {
+	return d.lookupIP(ctx, name)
 }
 
 func testResolver(t *testing.T, ctx context.Context, ps peerstore.AddrBook, peers []peer.AddrInfo, source madns.BasicResolver) network.MultiaddrDNSResolver {
@@ -182,23 +186,69 @@ func TestDNSResolverRefresh(t *testing.T) {
 		}
 		require.Equal(t, []ma.Multiaddr{old}, resolve())
 		require.Empty(t, ps.Addrs(id), "only swarm should write to the peerstore")
-		time.Sleep(10 * time.Minute)
+		time.Sleep(time.Hour - time.Second)
 		require.Equal(t, 1, calls, "no periodic refresh")
 		require.ElementsMatch(t, []ma.Multiaddr{old, fresh}, resolve())
-		require.Equal(t, 2, calls)
-		time.Sleep(59 * time.Second)
+		require.Equal(t, 1, calls)
+		time.Sleep(time.Second)
 		// A different IP in the peerstore must not hide the configured one.
 		ps.AddAddr(id, ma.StringCast("/ip4/192.0.2.2/tcp/1234"), peerstore.TempAddrTTL)
 		require.ElementsMatch(t, []ma.Multiaddr{old, fresh}, resolve())
 		require.Equal(t, 2, calls)
-		time.Sleep(time.Second)
-		resolve()
-		require.Equal(t, 3, calls)
 
 		// A later dial may supply only the name after the peerstore IP expires.
 		time.Sleep(peerstore.TempAddrTTL)
 		require.Empty(t, ps.Addrs(id))
 		require.ElementsMatch(t, []ma.Multiaddr{old, fresh}, resolve())
+		require.Equal(t, 2, calls)
+	})
+}
+
+func TestDNSResolverFailedRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ps := pstoremem.NewAddrBook()
+		defer ps.Close()
+		id := test.RandPeerIDFatal(t)
+		name := ma.StringCast("/dnsaddr/seed.invalid")
+		old := ma.StringCast("/ip4/192.0.2.1/tcp/6150")
+		fresh := ma.StringCast("/ip4/192.0.2.2/tcp/6150")
+		var calls int
+		r := testResolver(t, t.Context(), ps, nil, &testDNS{lookup: func(ctx context.Context, _ string) ([]string, error) {
+			calls++
+			switch calls {
+			case 1:
+				return []string{"dnsaddr=" + old.String()}, nil
+			case 2:
+				<-ctx.Done()
+				return nil, ctx.Err()
+			case 3:
+				return nil, nil
+			default:
+				return []string{"dnsaddr=" + fresh.String()}, nil
+			}
+		}})
+		start := time.Now()
+		checkAt := func(at time.Duration, want ma.Multiaddr, wantCalls int) {
+			t.Helper()
+			time.Sleep(time.Until(start.Add(at)))
+			got, err := r.ResolveDNSAddr(t.Context(), id, name, 4, 100)
+			require.NoError(t, err)
+			require.Equal(t, []ma.Multiaddr{want}, got)
+			require.Equal(t, at, time.Since(start), "a cached address must not wait for DNS")
+			synctest.Wait()
+			require.Equal(t, wantCalls, calls)
+		}
+
+		const refresh = time.Hour
+		const retry = refresh + time.Minute
+		checkAt(0, old, 1)
+		checkAt(refresh, old, 2)
+		checkAt(refresh, old, 2) // another dial during the refresh
+		checkAt(refresh+dnsLookupTimeout, old, 2)
+		checkAt(retry-time.Second, old, 2)
+		checkAt(retry, old, 3) // empty answer
+		checkAt(retry+time.Minute, old, 4)
+		checkAt(retry+time.Minute, fresh, 4)
 	})
 }
 
@@ -234,6 +284,51 @@ func TestDNSResolverCachedNames(t *testing.T) {
 			require.Len(t, ips, 1)
 			require.True(t, isDialableIP(ips[0]))
 		}
+	})
+}
+
+func TestDNSResolverSharesIPLookup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		r := testResolver(t, t.Context(), nil, nil, &testDNS{lookupIP: func(ctx context.Context, _ string) ([]net.IPAddr, error) {
+			if calls.Add(1) > 1 {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			time.Sleep(time.Second)
+			return []net.IPAddr{{IP: net.ParseIP("192.0.2.1")}, {IP: net.ParseIP("192.0.2.2")}}, nil
+		}})
+		tcp := ma.StringCast("/dns4/Host.invalid/tcp/6150")
+		quic := ma.StringCast("/dns4/host.invalid./udp/7250/quic-v1")
+		var tcpAddrs []ma.Multiaddr
+		var tcpErr error
+		go func() {
+			tcpAddrs, tcpErr = r.ResolveDNSComponent(t.Context(), tcp, 1)
+		}()
+		synctest.Wait()
+		got, err := r.ResolveDNSComponent(t.Context(), quic, 100)
+		synctest.Wait()
+		require.NoError(t, tcpErr)
+		require.Equal(t, []ma.Multiaddr{ma.StringCast("/ip4/192.0.2.1/tcp/6150")}, tcpAddrs)
+		require.NoError(t, err)
+		require.Equal(t, []ma.Multiaddr{
+			ma.StringCast("/ip4/192.0.2.1/udp/7250/quic-v1"),
+			ma.StringCast("/ip4/192.0.2.2/udp/7250/quic-v1"),
+		}, got)
+		require.EqualValues(t, 1, calls.Load())
+
+		// A failed refresh must leave both IPs available to the next dial.
+		time.Sleep(time.Hour)
+		_, err = r.ResolveDNSComponent(t.Context(), quic, 1)
+		require.NoError(t, err)
+		time.Sleep(dnsLookupTimeout)
+		got, err = r.ResolveDNSComponent(t.Context(), tcp, 100)
+		require.NoError(t, err)
+		require.Equal(t, []ma.Multiaddr{
+			ma.StringCast("/ip4/192.0.2.1/tcp/6150"),
+			ma.StringCast("/ip4/192.0.2.2/tcp/6150"),
+		}, got)
+		require.EqualValues(t, 2, calls.Load())
 	})
 }
 
@@ -362,10 +457,16 @@ func TestDNSResolverCacheLimit(t *testing.T) {
 		defer ps.Close()
 		id := test.RandPeerIDFatal(t)
 		var calls int
-		r := testResolver(t, t.Context(), ps, nil, &testDNS{lookup: func(context.Context, string) ([]string, error) {
-			calls++
-			return []string{"dnsaddr=/ip4/192.0.2.1/tcp/6150"}, nil
-		}})
+		r := testResolver(t, t.Context(), ps, nil, &testDNS{
+			lookup: func(context.Context, string) ([]string, error) {
+				calls++
+				return []string{"dnsaddr=/ip4/192.0.2.1/tcp/6150"}, nil
+			},
+			lookupIP: func(context.Context, string) ([]net.IPAddr, error) {
+				calls++
+				return []net.IPAddr{{IP: net.ParseIP("192.0.2.1")}}, nil
+			},
+		})
 		resolve := func(i int) {
 			t.Helper()
 			addr := ma.StringCast("/dnsaddr/peer" + strconv.Itoa(i) + ".invalid")
@@ -374,9 +475,13 @@ func TestDNSResolverCacheLimit(t *testing.T) {
 			require.Len(t, got, 1)
 			time.Sleep(time.Millisecond)
 		}
-		for i := range maxDNSLookups + 1 {
+		for i := range maxDNSLookups {
 			resolve(i)
 		}
+		// An A lookup uses the same capacity as the TXT lookups.
+		got, err := r.ResolveDNSComponent(t.Context(), ma.StringCast("/dns4/peer0.invalid/tcp/6150"), 100)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
 		resolve(1)
 		require.Equal(t, maxDNSLookups+1, calls, "the second name is still cached")
 		resolve(0)

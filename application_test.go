@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -112,8 +113,17 @@ func TestMakeFriendsWithDNSOnlyBootstrap(t *testing.T) {
 	seed := ts.bootstrapAddrs[0]
 	// Both names exist only on this server. The peer needs TXT and A
 	// before it can make its first connection to the DHT.
-	addr := strings.Replace(seed.Addrs[0].String(), "/ip4/127.0.0.1", "/dns4/host.invalid", 1)
-	ts.Contains(addr, "/dns4/host.invalid")
+	records := make([]dns.RR, len(seed.Addrs))
+	for i, addr := range seed.Addrs {
+		name := strings.Replace(addr.String(), "/ip4/127.0.0.1", "/dns4/host.invalid", 1)
+		ts.Contains(name, "/dns4/host.invalid")
+		records[i] = &dns.TXT{
+			Hdr: dns.RR_Header{Name: "_dnsaddr.seed.invalid.", Rrtype: dns.TypeTXT, Class: dns.ClassINET},
+			Txt: []string{"dnsaddr=" + name + "/p2p/" + seed.ID.String()},
+		}
+	}
+	ts.Len(records, 2)
+	var lookups atomic.Int32
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	ts.NoError(err)
 	srv := &dns.Server{Listener: listener, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
@@ -122,8 +132,9 @@ func TestMakeFriendsWithDNSOnlyBootstrap(t *testing.T) {
 		reply := new(dns.Msg).SetReply(req)
 		switch {
 		case q.Name == "_dnsaddr.seed.invalid." && q.Qtype == dns.TypeTXT:
-			reply.Answer = []dns.RR{&dns.TXT{Hdr: header, Txt: []string{"dnsaddr=" + addr + "/p2p/" + seed.ID.String()}}}
+			reply.Answer = records
 		case q.Name == "host.invalid." && q.Qtype == dns.TypeA:
+			lookups.Add(1)
 			reply.Answer = []dns.RR{&dns.A{Hdr: header, A: net.IPv4(127, 0, 0, 1)}}
 		default:
 			t.Errorf("unexpected peer DNS question %v", q)
@@ -139,6 +150,7 @@ func TestMakeFriendsWithDNSOnlyBootstrap(t *testing.T) {
 	})
 	ts.Eventually(func() bool { return peer2.app.P2p.IsConnected(seed.ID) }, 5*time.Second, 10*time.Millisecond)
 	ts.makeFriends(peer2, peer1)
+	ts.EqualValues(1, lookups.Load(), "TCP and QUIC should share one A lookup")
 }
 
 func TestRemovePeer(t *testing.T) {

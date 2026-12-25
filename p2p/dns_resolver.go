@@ -16,7 +16,8 @@ import (
 
 const (
 	dnsLookupTimeout   = 3 * time.Second
-	dnsRefreshInterval = time.Minute
+	dnsRefreshInterval = time.Hour
+	dnsRetryWithAddrs  = time.Minute
 	dnsRetryInterval   = 5 * time.Second
 	// Match swarm's maximumResolvedAddresses. Each caller may have a
 	// smaller remaining budget, which only applies to its own result.
@@ -36,18 +37,21 @@ type dnsResolver struct {
 }
 
 type dnsKey struct {
+	protocol int
+	name     string
+	// Only /dnsaddr filters records by peer, suffix and recursion depth.
 	id     peer.ID
-	name   string
 	suffix string
 	depth  int
 }
 
-// Keep the result until the next refresh. A peer's next dial can be
-// several minutes away, longer than peerstore.TempAddrTTL.
+// Each attempt starts with the last successful result. Under mu we can
+// read it even during a refresh. After done closes all fields are final.
 type dnsLookup struct {
 	started time.Time
 	done    chan struct{}
 	addrs   []ma.Multiaddr
+	success bool
 	err     error
 }
 
@@ -89,66 +93,108 @@ func (r *dnsResolver) ResolveDNSAddr(ctx context.Context, id peer.ID, addr ma.Mu
 		return []ma.Multiaddr{addr}, nil
 	}
 
+	// Swarm already has the peerstore addresses. They may be stale, so
+	// always include the configured IPs.
+	configured := r.configuredIPs[id]
+	hasIP := len(configured) > 0 || slices.ContainsFunc(r.peers.Addrs(id), isDialableIP)
+
+	// The standard resolver filters TXT records by peer ID and by every
+	// component following /dnsaddr. Only share equivalent lookups.
+	key := dnsKey{
+		protocol: ma.P_DNSADDR,
+		name:     dns.CanonicalName(addr[0].Value()),
+		id:       id,
+		suffix:   string(addr[1:].Bytes()),
+		depth:    recursionLimit,
+	}
+	resolved, err := r.lookup(ctx, key, addr, hasIP)
+	if err != nil {
+		return nil, err
+	}
+	addrs := ma.Unique(slices.Concat(configured, resolved))
+	return addrs[:min(len(addrs), outputLimit)], nil
+}
+
+// Swarm resolves /dns, /dns4 and /dns6 separately, without a peer ID.
+// Cache just the IPs so TCP and QUIC can share the same lookup.
+func (r *dnsResolver) ResolveDNSComponent(ctx context.Context, addr ma.Multiaddr, limit int) ([]ma.Multiaddr, error) {
+	if limit <= 0 || len(addr) == 0 {
+		return nil, nil
+	}
+	protocol := addr[0].Protocol().Code
+	if protocol != ma.P_DNS && protocol != ma.P_DNS4 && protocol != ma.P_DNS6 {
+		return []ma.Multiaddr{addr}, nil
+	}
+	key := dnsKey{protocol: protocol, name: dns.CanonicalName(addr[0].Value())}
+	ips, err := r.lookup(ctx, key, addr[:1], false)
+	if err != nil {
+		return nil, err
+	}
+	addrs := make([]ma.Multiaddr, min(len(ips), limit))
+	for i := range addrs {
+		addrs[i] = ips[i].Encapsulate(addr[1:])
+	}
+	return addrs, nil
+}
+
+// The returned slice belongs to the cache. Callers apply their own limits
+// and transport suffixes without changing it.
+func (r *dnsResolver) lookup(ctx context.Context, key dnsKey, addr ma.Multiaddr, hasIP bool) ([]ma.Multiaddr, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if err := r.ctx.Err(); err != nil {
 		return nil, err
 	}
-	// Swarm already has the peerstore addresses. They may be stale, so
-	// always include the configured IPs and let swarm deduplicate them.
-	addrs := slices.Clone(r.configuredIPs[id])
-	hasIP := len(addrs) > 0 || slices.ContainsFunc(r.peers.Addrs(id), isDialableIP)
 
-	// The standard resolver filters TXT records by peer ID and by every
-	// component following /dnsaddr. Only share equivalent lookups.
-	key := dnsKey{id, dns.CanonicalName(addr[0].Value()), string(addr[1:].Bytes()), recursionLimit}
-	r.mu.Lock()
-	lookup := r.lookups[key]
-	if lookup != nil && lookup.finished() {
-		// Swarm handles names such as /dns4 and /dns6 in a later step.
-		addrs = append(addrs, lookup.addrs...)
-		interval := dnsRefreshInterval
-		if !hasIP && !slices.ContainsFunc(lookup.addrs, isDialableIP) {
-			interval = dnsRetryInterval
-		}
-		if time.Since(lookup.started) >= interval {
-			delete(r.lookups, key)
-			lookup = nil
-		}
-	}
-	if lookup == nil && r.makeRoom() {
-		lookup = r.startLookup(id, addr, recursionLimit)
-		r.lookups[key] = lookup
-	}
-	r.mu.Unlock()
-
-	if hasIP || len(addrs) > 0 {
-		addrs = ma.Unique(addrs)
-		return addrs[:min(len(addrs), outputLimit)], nil
+	lookup, cached := r.sharedLookup(key, addr, hasIP)
+	if hasIP || len(cached) > 0 {
+		return cached, nil
 	}
 	if lookup == nil {
-		// All slots are busy. A peer without an IP still needs DNS.
-		lookup = r.startLookup(id, addr, recursionLimit)
+		// A peer without an IP still needs DNS when the cache is full.
+		lookup = r.startLookup(key, addr, nil)
 	}
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-lookup.done:
-		return slices.Clone(lookup.addrs[:min(len(lookup.addrs), outputLimit)]), lookup.err
+		return lookup.addrs, lookup.err
 	}
 }
 
-// Swarm resolves /dns, /dns4 and /dns6 separately, without a peer ID.
-func (r *dnsResolver) ResolveDNSComponent(ctx context.Context, addr ma.Multiaddr, limit int) ([]ma.Multiaddr, error) {
-	if err := r.ctx.Err(); err != nil {
-		return nil, err
+// sharedLookup returns the current lookup and a snapshot of the cached addresses.
+// It returns nil, nil if a new key can't fit because all lookups are in flight.
+func (r *dnsResolver) sharedLookup(key dnsKey, addr ma.Multiaddr, hasIP bool) (*dnsLookup, []ma.Multiaddr) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	var cached []ma.Multiaddr
+	if prev := r.lookups[key]; prev != nil {
+		if !prev.needsRefresh(hasIP) {
+			return prev, prev.addrs
+		}
+		cached = prev.addrs
+	} else if !r.makeRoom() {
+		return nil, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, dnsLookupTimeout)
-	defer cancel()
-	stop := context.AfterFunc(r.ctx, cancel)
-	defer stop()
-	return r.source.ResolveDNSComponent(ctx, addr, limit)
+
+	lookup := r.startLookup(key, addr, cached)
+	r.lookups[key] = lookup
+	return lookup, cached
+}
+
+func (l *dnsLookup) needsRefresh(hasIP bool) bool {
+	if !l.finished() {
+		return false
+	}
+	interval := dnsRetryInterval
+	if l.success {
+		interval = dnsRefreshInterval
+	} else if hasIP || len(l.addrs) > 0 {
+		interval = dnsRetryWithAddrs
+	}
+	return time.Since(l.started) >= interval
 }
 
 // makeRoom evicts the oldest completed lookup. Never evict a lookup
@@ -173,13 +219,26 @@ func (r *dnsResolver) makeRoom() bool {
 
 // A successful IP dial cancels the caller's context. The refresh
 // still needs to finish for the next dial.
-func (r *dnsResolver) startLookup(id peer.ID, addr ma.Multiaddr, recursionLimit int) *dnsLookup {
-	lookup := &dnsLookup{started: time.Now(), done: make(chan struct{})}
+func (r *dnsResolver) startLookup(key dnsKey, addr ma.Multiaddr, cached []ma.Multiaddr) *dnsLookup {
+	lookup := &dnsLookup{started: time.Now(), done: make(chan struct{}), addrs: cached}
 	ctx, cancel := context.WithTimeout(r.ctx, dnsLookupTimeout)
 	go func() {
-		defer close(lookup.done)
 		defer cancel()
-		lookup.addrs, lookup.err = r.source.ResolveDNSAddr(ctx, id, addr, recursionLimit, maxDNSAddrs)
+		var addrs []ma.Multiaddr
+		var err error
+		if key.protocol == ma.P_DNSADDR {
+			addrs, err = r.source.ResolveDNSAddr(ctx, key.id, addr, key.depth, maxDNSAddrs)
+		} else {
+			addrs, err = r.source.ResolveDNSComponent(ctx, addr, maxDNSAddrs)
+		}
+		r.mu.Lock()
+		if err == nil && len(addrs) > 0 {
+			lookup.addrs = addrs
+			lookup.success = true
+		}
+		lookup.err = err
+		close(lookup.done)
+		r.mu.Unlock()
 	}()
 	return lookup
 }

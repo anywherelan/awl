@@ -147,11 +147,13 @@ func TestParallelDNSResolverIPFamilies(t *testing.T) {
 	resolve("/dns6/host.invalid", 10, ip6)
 	require.EqualValues(t, 1, v4.Load())
 	require.EqualValues(t, 1, v6.Load())
-	resolve("/dns/host.invalid", 10, ip4, ip6)
 	resolve("/dns/host.invalid", 1, ip4)
+	resolve("/dns/host.invalid", 10, ip4, ip6)
 	resolve("/dns/v4.invalid", 10, ip4)
 	resolve("/dns/host.invalid", 0)
-	require.EqualValues(t, 8, marker.calls.Load())
+	require.EqualValues(t, 3, v4.Load())
+	require.EqualValues(t, 3, v6.Load())
+	require.EqualValues(t, 6, marker.calls.Load())
 }
 
 func TestParallelDNSResolverConcurrentLookups(t *testing.T) {
@@ -245,11 +247,21 @@ func TestDNSResolverSharedDeadline(t *testing.T) {
 			return ctx.Err()
 		}}
 		r := NewDNSResolver(t.Context(), nil, nil, dialer)
-		start := time.Now()
-		_, err := r.ResolveDNSComponent(t.Context(), ma.StringCast("/dns/host.invalid/tcp/6150"), 100)
-		require.ErrorIs(t, err, context.DeadlineExceeded)
-		require.Equal(t, 3*time.Second, time.Since(start))
-		require.EqualValues(t, 8, calls.Load(), "all four servers for each family")
+		check := func(addr string, wantWait time.Duration, wantCalls int32) {
+			t.Helper()
+			start := time.Now()
+			_, err := r.ResolveDNSComponent(t.Context(), ma.StringCast(addr), 100)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Equal(t, wantWait, time.Since(start))
+			require.Equal(t, wantCalls, calls.Load())
+		}
+		const tcp = "/dns/host.invalid/tcp/6150"
+		const quic = "/dns/host.invalid/udp/6150/quic-v1"
+		retryAt := time.Now().Add(5 * time.Second)
+		check(tcp, 3*time.Second, 8) // four servers per family
+		check(quic, 0, 8)            // same failure, no new sockets
+		time.Sleep(time.Until(retryAt))
+		check(quic, 3*time.Second, 16)
 	})
 }
 
