@@ -8,6 +8,9 @@ mkdir -p "$builddir"
 awlflutterdir="$awldir/../awl-flutter"
 tempdir=${TMPDIR:-/tmp}
 
+# When updating Wintun, verify the ZIP's SHA-256 against https://www.wintun.net/.
+# Run sha256sum wintun/bin/{x86,amd64,arm64}/wintun.dll after extraction and
+# update wintunSHA256 in embeds/wintun_windows.go in the same commit (x86 = 386).
 wintun_version="wintun-0.14.1"
 wintun_dir="$tempdir/$wintun_version"
 

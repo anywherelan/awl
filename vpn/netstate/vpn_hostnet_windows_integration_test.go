@@ -463,12 +463,14 @@ func TestGatewayHostNetNATRollback(t *testing.T) {
 // closing is idempotent for tests that close it manually.
 func createTestTUN(t *testing.T) (winipcfg.LUID, string, tun.Device) {
 	t.Helper()
-	embeds.EmbedWintun()
+	release, err := embeds.PrepareWintun()
+	require.NoError(t, err)
+	defer release()
 
 	tun.WintunTunnelType = "AnywherelanTest"
 
 	var device tun.Device
-	err := elevate.DoAsSystem(func() error {
+	err = elevate.DoAsSystem(func() error {
 		var err error
 		device, err = tun.CreateTUNWithRequestedGUID(testTunName, testTunGUID, 1420)
 		return err
