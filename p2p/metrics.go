@@ -161,6 +161,12 @@ func (p *P2p) PeersWithAddrsCount() int {
 	return len(p.host.Peerstore().PeersWithAddrs())
 }
 
+// ListenAddresses returns the addresses passed to libp2p at startup and
+// those it currently listens on. A requested port of zero lets the OS pick it.
+func (p *P2p) ListenAddresses() (requested, bound []multiaddr.Multiaddr) {
+	return slices.Clone(p.config.ListenAddrs), p.host.Network().ListenAddresses()
+}
+
 func (p *P2p) AnnouncedAs() []multiaddr.Multiaddr {
 	return p.host.Addrs()
 }

@@ -251,13 +251,27 @@ type (
 	}
 
 	GeneralDebugInfo struct {
-		Version string
-		Uptime  string
+		Version    string
+		Uptime     string
+		CapturedAt time.Time `json:",omitzero"`
+		OS         string    `json:",omitempty"`
+		Arch       string    `json:",omitempty"`
+		GoVersion  string    `json:",omitempty"`
+		AppType    string    `json:",omitempty"`
+		// Revision identifies the source revision recorded by Go at build time.
+		Revision string `json:",omitempty"`
+		// Modified reports whether the working tree had local changes at build time.
+		Modified *bool `json:",omitempty"`
 	}
 	DhtDebugInfo struct {
-		RoutingTableSize    int
-		RoutingTable        []kbucket.PeerInfo
-		Reachability        string `enums:"Unknown,Public,Private"`
+		RoutingTableSize int
+		RoutingTable     []kbucket.PeerInfo
+		Reachability     string `enums:"Unknown,Public,Private"`
+		// RequestedListenAddresses are the addresses passed to libp2p at startup.
+		RequestedListenAddresses []string `json:",omitzero"`
+		// BoundListenAddresses are the addresses libp2p currently listens on.
+		BoundListenAddresses []string `json:",omitzero"`
+		// ListenAddress lists the addresses announced to other peers.
 		ListenAddress       []string
 		PeersWithAddrsCount int
 		ReachableAddrs      []string

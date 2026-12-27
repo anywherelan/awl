@@ -4,7 +4,11 @@ import (
 	"bytes"
 	"fmt"
 	"net/http"
+	"runtime"
+	"runtime/debug"
 	"sort"
+	"strconv"
+	"time"
 	"unicode/utf8"
 
 	"github.com/labstack/echo/v4"
@@ -22,6 +26,7 @@ import (
 // @Success	200	{object}	entity.P2pDebugInfo
 // @Router		/debug/p2p_info [GET]
 func (h *Handler) GetP2pDebugInfo(c echo.Context) (err error) {
+	general := h.generalDebugInfo()
 	metricsByProtocol := h.p2p.NetworkStatsByProtocol()
 	bandwidthByProtocol := make(map[string]entity.BandwidthInfo, len(metricsByProtocol))
 	for key, val := range metricsByProtocol {
@@ -29,22 +34,22 @@ func (h *Handler) GetP2pDebugInfo(c echo.Context) (err error) {
 	}
 
 	reachableAddrs, unreachableAddrs, unknownAddrs := h.p2p.ConfirmedAddrs()
+	requested, bound := h.p2p.ListenAddresses()
 
 	debugInfo := entity.P2pDebugInfo{
-		General: entity.GeneralDebugInfo{
-			Version: config.Version,
-			Uptime:  h.p2p.Uptime().String(),
-		},
+		General: general,
 		DHT: entity.DhtDebugInfo{
-			RoutingTableSize:    h.p2p.RoutingTableSize(),
-			RoutingTable:        h.p2p.RoutingTablePeers(),
-			Reachability:        h.p2p.Reachability().String(),
-			ListenAddress:       maToStrings(h.p2p.AnnouncedAs()),
-			PeersWithAddrsCount: h.p2p.PeersWithAddrsCount(),
-			ReachableAddrs:      maToStrings(reachableAddrs),
-			UnreachableAddrs:    maToStrings(unreachableAddrs),
-			UnknownAddrs:        maToStrings(unknownAddrs),
-			BootstrapPeers:      h.p2p.BootstrapPeersStatsDetailed(),
+			RoutingTableSize:         h.p2p.RoutingTableSize(),
+			RoutingTable:             h.p2p.RoutingTablePeers(),
+			Reachability:             h.p2p.Reachability().String(),
+			RequestedListenAddresses: maToStrings(requested),
+			BoundListenAddresses:     maToStrings(bound),
+			ListenAddress:            maToStrings(h.p2p.AnnouncedAs()),
+			PeersWithAddrsCount:      h.p2p.PeersWithAddrsCount(),
+			ReachableAddrs:           maToStrings(reachableAddrs),
+			UnreachableAddrs:         maToStrings(unreachableAddrs),
+			UnknownAddrs:             maToStrings(unknownAddrs),
+			BootstrapPeers:           h.p2p.BootstrapPeersStatsDetailed(),
 		},
 		Connections: entity.ConnectionsDebugInfo{
 			ConnectedPeersCount:  h.p2p.ConnectedPeersCount(),
@@ -61,6 +66,33 @@ func (h *Handler) GetP2pDebugInfo(c echo.Context) (err error) {
 	}
 
 	return c.JSONPretty(http.StatusOK, debugInfo, "    ")
+}
+
+func (h *Handler) generalDebugInfo() entity.GeneralDebugInfo {
+	info := entity.GeneralDebugInfo{
+		CapturedAt: time.Now(),
+		Version:    config.Version,
+		Uptime:     h.p2p.Uptime().String(),
+		OS:         runtime.GOOS,
+		Arch:       runtime.GOARCH,
+		GoVersion:  runtime.Version(),
+		AppType:    h.conf.AppType().String(),
+	}
+	build, ok := debug.ReadBuildInfo()
+	if !ok {
+		return info
+	}
+	for _, setting := range build.Settings {
+		switch setting.Key {
+		case "vcs.revision":
+			info.Revision = setting.Value
+		case "vcs.modified":
+			if modified, err := strconv.ParseBool(setting.Value); err == nil {
+				info.Modified = &modified
+			}
+		}
+	}
+	return info
 }
 
 // @Tags		Debug

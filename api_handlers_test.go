@@ -4,13 +4,16 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/multiformats/go-multiaddr"
 
 	"github.com/anywherelan/awl/api"
 	"github.com/anywherelan/awl/config"
@@ -59,14 +62,52 @@ func TestGetP2pDebugInfo(t *testing.T) {
 
 	peer1 := ts.NewTestPeer(false)
 
+	start := time.Now()
 	debugInfo, err := peer1.api.P2pDebugInfo()
 	ts.NoError(err)
 	ts.NotEmpty(debugInfo.General.Version)
 	ts.NotEmpty(debugInfo.General.Uptime)
+	ts.WithinRange(debugInfo.General.CapturedAt, start, time.Now())
+	ts.Equal(runtime.GOOS, debugInfo.General.OS)
+	ts.Equal(runtime.GOARCH, debugInfo.General.Arch)
+	ts.Equal(runtime.Version(), debugInfo.General.GoVersion)
+	ts.Equal("awl", debugInfo.General.AppType)
 	ts.GreaterOrEqual(debugInfo.Connections.ConnectedPeersCount, 0)
 	ts.GreaterOrEqual(debugInfo.Connections.OpenConnectionsCount, 0)
 	ts.GreaterOrEqual(debugInfo.Connections.OpenStreamsCount, int64(0))
 	ts.NotEmpty(debugInfo.DHT.Reachability)
+	ts.Equal([]string{"/ip4/127.0.0.1/tcp/0", "/ip4/127.0.0.1/udp/0/quic-v1"}, debugInfo.DHT.RequestedListenAddresses)
+	host := peer1.app.P2p.Host()
+	bound := host.Network().ListenAddresses()
+	ts.Len(debugInfo.DHT.BoundListenAddresses, len(bound))
+	for _, addr := range bound {
+		ts.Contains(debugInfo.DHT.BoundListenAddresses, addr.String())
+	}
+	announced := host.Addrs()
+	ts.Len(debugInfo.DHT.ListenAddress, len(announced))
+	for _, addr := range announced {
+		ts.Contains(debugInfo.DHT.ListenAddress, addr.String())
+	}
+	ts.NotContains(string(peer1.app.LogBuffer.Bytes()), "No QUIC listener opened")
+}
+
+func TestGetP2pDebugInfo_UDPPortInUse(t *testing.T) {
+	ts := NewTestSuite(t)
+	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	ts.NoError(err)
+	defer udp.Close()
+
+	// libp2p still starts when only the TCP listener can open.
+	quic := fmt.Sprintf("/ip4/127.0.0.1/udp/%d/quic-v1", udp.LocalAddr().(*net.UDPAddr).Port)
+	peer1 := ts.newTestPeerWithConfig(false, []multiaddr.Multiaddr{
+		multiaddr.StringCast("/ip4/127.0.0.1/tcp/0"),
+		multiaddr.StringCast(quic),
+	}, nil, nil, nil)
+	info, err := peer1.api.P2pDebugInfo()
+	ts.NoError(err)
+	ts.Contains(info.DHT.RequestedListenAddresses, quic)
+	ts.NotContains(info.DHT.BoundListenAddresses, quic)
+	ts.Equal(1, strings.Count(string(peer1.app.LogBuffer.Bytes()), "No QUIC listener opened"))
 }
 
 func TestGetKnownPeers_Reconnect(t *testing.T) {

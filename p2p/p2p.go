@@ -201,9 +201,8 @@ func (p *P2p) InitHost(hostConfig HostConfig) (host.Host, error) {
 		return nil, fmt.Errorf("new conn manager: %v", err)
 	}
 
-	listenAddrs := hostConfig.ListenAddrs
-	if len(listenAddrs) == 0 {
-		listenAddrs = findListenAddrs()
+	if len(hostConfig.ListenAddrs) == 0 {
+		hostConfig.ListenAddrs = findListenAddrs()
 	}
 
 	if hostConfig.EnableAutoRelay {
@@ -229,7 +228,7 @@ func (p *P2p) InitHost(hostConfig HostConfig) (host.Host, error) {
 		libp2p.BandwidthReporter(p.bandwidthCounter),
 		libp2p.ConnectionManager(p.connManager),
 		libp2p.SwarmOpts(swarm.WithDialRanker(p.getDialRanker())),
-		libp2p.ListenAddrs(listenAddrs...),
+		libp2p.ListenAddrs(hostConfig.ListenAddrs...),
 		libp2p.AddrsFactory(p.localAddrs.announced),
 		libp2p.ChainOptions(transportOpts...),
 		libp2p.Routing(func(h host.Host) (routing.PeerRouting, error) {
