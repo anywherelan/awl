@@ -62,7 +62,6 @@ import (
 	"go.uber.org/goleak"
 	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wireguard/tun"
-	"golang.zx2c4.com/wireguard/windows/elevate"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 
 	"github.com/anywherelan/awl/embeds"
@@ -97,9 +96,11 @@ func verifyNoLeaks(t *testing.T) {
 
 func requireAdmin(t *testing.T) {
 	t.Helper()
-	if !windows.GetCurrentProcessToken().IsElevated() {
-		t.Fatal("hostnet tests require Administrator; the vpn_hostnet build tag means this run is deliberate, so failing loudly instead of skipping")
-	}
+	sid, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	require.NoError(t, err)
+	admin, err := windows.Token(0).IsMember(sid)
+	require.NoError(t, err)
+	require.True(t, admin, "hostnet tests require administrator rights")
 }
 
 // startManager runs Manager.Start with a test-scoped context, populating the
@@ -469,13 +470,8 @@ func createTestTUN(t *testing.T) (winipcfg.LUID, string, tun.Device) {
 
 	tun.WintunTunnelType = "AnywherelanTest"
 
-	var device tun.Device
-	err = elevate.DoAsSystem(func() error {
-		var err error
-		device, err = tun.CreateTUNWithRequestedGUID(testTunName, testTunGUID, 1420)
-		return err
-	})
-	require.NoError(t, err, "create test Wintun adapter (is wintun.dll extraction working?)")
+	device, err := tun.CreateTUNWithRequestedGUID(testTunName, testTunGUID, 1420)
+	require.NoError(t, err, "create test Wintun adapter")
 	closed := false
 	t.Cleanup(func() {
 		if !closed {
