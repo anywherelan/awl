@@ -57,7 +57,7 @@ func (s *retrySchedule) due(id peer.ID, now time.Time) bool {
 
 // failed records an attempt that did not reach the peer and puts the next one
 // off.
-func (s *retrySchedule) failed(id peer.ID, now time.Time, base time.Duration, err error) {
+func (s *retrySchedule) failed(id peer.ID, now time.Time, base time.Duration, err error) time.Time {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -67,6 +67,7 @@ func (s *retrySchedule) failed(id peer.ID, now time.Time, base time.Duration, er
 	state.lastAttempt = now
 	state.lastErr = err.Error()
 	s.peers[id] = state
+	return state.next
 }
 
 // state is what is remembered about the peer, if anything.

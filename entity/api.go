@@ -106,6 +106,10 @@ type (
 		PeerstoreAddrs []string `json:",omitempty"`
 		// Reconnect is set for a peer we fail to reach.
 		Reconnect *KnownPeerReconnectInfo `json:",omitempty"`
+		// ConnectionHistory is only included in debug/p2p_info, oldest first.
+		ConnectionHistory []p2p.ConnectionEvent `json:",omitempty"`
+		// OmittedConnectionEvents counts events between the first and last eight.
+		OmittedConnectionEvents int `json:",omitempty"`
 	}
 
 	KnownPeerReconnectInfo struct {

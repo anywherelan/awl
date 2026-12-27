@@ -35,7 +35,7 @@ func TestConnectToKnownPeers_BacksOff(t *testing.T) {
 	const base = 50 * time.Millisecond
 	rounds := 0
 	for start := time.Now(); time.Since(start) < 20*base; rounds++ {
-		a.connectToKnownPeers(t.Context(), time.Second, base, []KnownPeer{offline, eager}, false)
+		a.connectToKnownPeers(t.Context(), time.Second, base, []KnownPeer{offline, eager}, triggerPeriodic, false)
 		time.Sleep(base / 10)
 	}
 
@@ -50,7 +50,7 @@ func TestReconnectInfo(t *testing.T) {
 	offline := KnownPeer{ID: test.RandPeerIDFatal(t)}
 	require.Nil(t, a.ReconnectInfo(offline.ID), "nothing is held against a peer that was not tried yet")
 
-	a.connectToKnownPeers(t.Context(), time.Second, time.Hour, []KnownPeer{offline}, false)
+	a.connectToKnownPeers(t.Context(), time.Second, time.Hour, []KnownPeer{offline}, triggerPeriodic, false)
 	info := a.ReconnectInfo(offline.ID)
 	require.NotNil(t, info)
 	require.Equal(t, 1, info.Failures)
@@ -65,7 +65,7 @@ func TestConnectToKnownPeers_SkipsPeerBeingRedialed(t *testing.T) {
 	a := newTestP2p(t, nil, "/ip4/127.0.0.1/tcp/0")
 	offline := KnownPeer{ID: test.RandPeerIDFatal(t)}
 	round := func() {
-		a.connectToKnownPeers(t.Context(), time.Second, time.Hour, []KnownPeer{offline}, true)
+		a.connectToKnownPeers(t.Context(), time.Second, time.Hour, []KnownPeer{offline}, triggerStart, true)
 	}
 
 	a.redials.Store(offline.ID, struct{}{})
@@ -88,12 +88,12 @@ func TestConnectToKnownPeers_ForceClearsSwarmBackoff(t *testing.T) {
 	knownPeers := []KnownPeer{{ID: offline.ID}, {ID: eager.ID, Eager: true}}
 
 	// Being eager gets a peer an attempt every round, but not a clean slate
-	a.connectToKnownPeers(t.Context(), time.Second, time.Hour, knownPeers, false)
+	a.connectToKnownPeers(t.Context(), time.Second, time.Hour, knownPeers, triggerPeriodic, false)
 	require.Equal(t, 1, a.retries.failuresOf(eager.ID))
 	require.True(t, backoff.Backoff(offline.ID, offline.Addrs[0]))
 	require.True(t, backoff.Backoff(eager.ID, eager.Addrs[0]))
 
-	a.connectToKnownPeers(t.Context(), time.Second, time.Hour, knownPeers, true)
+	a.connectToKnownPeers(t.Context(), time.Second, time.Hour, knownPeers, triggerStart, true)
 	require.False(t, backoff.Backoff(offline.ID, offline.Addrs[0]))
 	require.False(t, backoff.Backoff(eager.ID, eager.Addrs[0]))
 }
@@ -109,7 +109,7 @@ func TestConnectToKnownPeers_Bootstrap(t *testing.T) {
 	})
 	// With a pause this long nobody gets a second turn by the schedule
 	round := func() (bootstrapBefore, bootstrapAfter int) {
-		result := a.connectToKnownPeers(t.Context(), 5*time.Second, time.Hour, nil, false)
+		result := a.connectToKnownPeers(t.Context(), 5*time.Second, time.Hour, nil, triggerPeriodic, false)
 		return result.bootstrapBefore, result.bootstrapAfter
 	}
 

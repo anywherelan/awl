@@ -62,7 +62,7 @@ func (h *Handler) GetP2pDebugInfo(c echo.Context) (err error) {
 			Total:      makeBandwidthInfo(h.p2p.NetworkStats()),
 			ByProtocol: bandwidthByProtocol,
 		},
-		KnownPeers: h.getKnownPeers(),
+		KnownPeers: h.getKnownPeers(true),
 	}
 
 	return c.JSONPretty(http.StatusOK, debugInfo, "    ")

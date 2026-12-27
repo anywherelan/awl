@@ -58,6 +58,9 @@ const (
 	networkBootstrapReturned = "bootstrap_returned"
 	networkNotified          = "notified"
 
+	triggerStart    = "start"
+	triggerPeriodic = "periodic"
+
 	// enoughBootstrapPeers is how many connected bootstrap peers make the
 	// unreachable rest not worth trying every round: both the DHT and autorelay
 	// want two.
@@ -128,6 +131,7 @@ type P2p struct {
 	bootstrapPeers   []peer.AddrInfo
 	startedAt        time.Time
 	bootstrapsInfo   atomic.Pointer[map[string]BootstrapPeerDebugInfo]
+	history          peerHistories
 
 	// one per TCP transport instance: the main host plus the AutoNAT
 	// dial-back hosts go-libp2p builds from the same transport options
@@ -354,21 +358,54 @@ func (p *P2p) ClearBackoff(peerID peer.ID) {
 }
 
 func (p *P2p) ConnectPeer(ctx context.Context, peerID peer.ID) error {
+	attempt, err := p.connectPeer(ctx, peerID)
+	p.recordAttempt(peerID, "on_demand", attempt)
+	return err
+}
+
+func (p *P2p) connectPeer(ctx context.Context, peerID peer.ID) (ConnectionEvent, error) {
 	if p.IsConnected(peerID) {
-		return nil
+		return ConnectionEvent{}, nil
 	}
 
 	// FindPeer runs until peer is found in DHT or context is cancelled, so a timeout is mandatory
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
+	start := time.Now()
 	peerInfo, err := p.FindPeer(ctx, peerID)
+	elapsed := Duration(time.Since(start))
 	if err != nil {
-		return fmt.Errorf("could not find peer %s: %v", peerID.String(), err)
+		attempt := failedAttempt(ctx, "find_peer_failed", err)
+		attempt.FindPeerDuration = &elapsed
+		return attempt, fmt.Errorf("could not find peer %s: %w", peerID.String(), err)
 	}
-	err = p.host.Connect(ctx, peerInfo)
+	attempt, err := connect(ctx, p.host, peerInfo)
+	attempt.FindPeerDuration = &elapsed
+	return attempt, err
+}
 
-	return err
+func connect(ctx context.Context, h host.Host, info peer.AddrInfo) (ConnectionEvent, error) {
+	start := time.Now()
+	err := h.Connect(ctx, info)
+	elapsed := Duration(time.Since(start))
+	attempt := ConnectionEvent{Result: "success"}
+	if err != nil {
+		attempt = failedAttempt(ctx, "connect_failed", err)
+	}
+	attempt.ConnectDuration = &elapsed
+	if deadline, ok := ctx.Deadline(); ok {
+		attempt.ConnectBudget = new(Duration(max(0, deadline.Sub(start))))
+	}
+	return attempt, err
+}
+
+func failedAttempt(ctx context.Context, result string, err error) ConnectionEvent {
+	attempt := ConnectionEvent{Result: result, Error: shortError(err.Error())}
+	if cause := ctx.Err(); cause != nil {
+		attempt.ContextError = cause.Error()
+	}
+	return attempt
 }
 
 func (p *P2p) FindPeer(ctx context.Context, id peer.ID) (peer.AddrInfo, error) {
@@ -454,7 +491,12 @@ func (p *P2p) Bootstrap() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := p.basicHost.Connect(ctx, peerAddr); err != nil && !errors.Is(err, context.Canceled) {
+			connected := p.IsConnected(peerAddr.ID)
+			attempt, err := connect(ctx, p.basicHost, peerAddr)
+			if !connected {
+				p.recordAttempt(peerAddr.ID, triggerStart, attempt)
+			}
+			if err != nil && !errors.Is(err, context.Canceled) {
 				p.logger.Warnf("Failed to connect to bootstrap node %s: %v", peerAddr.ID, err)
 			} else if err == nil {
 				p.logger.Infof("Connection established with bootstrap node: %s", peerAddr.ID)
@@ -567,8 +609,8 @@ func (p *P2p) MaintainBackgroundConnections(
 	case <-p.dhtBootstrapFinishedChan:
 	}
 
-	round := func(force bool) roundResult {
-		return p.connectToKnownPeers(ctx, timeout, interval, knownPeersFunc(), force)
+	round := func(reason string, force bool) roundResult {
+		return p.connectToKnownPeers(ctx, timeout, interval, knownPeersFunc(), reason, force)
 	}
 	// startOver is for the start and for every time the network comes back,
 	// which is no different from a start: whatever the schedule remembers about
@@ -577,7 +619,7 @@ func (p *P2p) MaintainBackgroundConnections(
 		p.retries.reset()
 		lan.forgetFailures()
 		p.localAddrs.forgetInterfaces()
-		p.logger.Infof("reconnect round 1/2 (%s): %s", reason, round(true))
+		p.logger.Infof("reconnect round 1/2 (%s): %s", reason, round(reason, true))
 
 		// retry once after a short delay in case of network instability
 		select {
@@ -585,14 +627,14 @@ func (p *P2p) MaintainBackgroundConnections(
 			return 0
 		case <-time.After(p.firstRetryDelay):
 		}
-		result := round(true)
+		result := round(reason, true)
 		p.logger.Infof("reconnect round 2/2 (%s): %s", reason, result)
 
 		return result.bootstrapAfter
 	}
 
 	p.logger.Info("connecting to known peers")
-	bootstrapConnected := startOver("start")
+	bootstrapConnected := startOver(triggerStart)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
@@ -605,7 +647,7 @@ func (p *P2p) MaintainBackgroundConnections(
 			p.logger.Infof("reconnect schedule reset, retrying all known and bootstrap peers, reason: %s", reason)
 			bootstrapConnected = startOver(reason)
 		case <-ticker.C:
-			result := round(false)
+			result := round(triggerPeriodic, false)
 			// Having no bootstrap peer at all and then getting one back is how
 			// the return of the network looks from here
 			if result.bootstrapAfter > 0 && (result.bootstrapBefore == 0 || bootstrapConnected == 0) {
@@ -682,15 +724,41 @@ func errorKind(err error, id peer.ID) string {
 }
 
 // connectToKnownPeers makes one round over the known and the bootstrap peers:
-// tries the ones whose turn has come, or all of them with force, and pings the
+// tries the ones whose turn has come, or all of them on a restart, and pings the
 // connected ones.
 func (p *P2p) connectToKnownPeers(
-	ctx context.Context, timeout, retryBase time.Duration, knownPeers []KnownPeer, force bool,
+	ctx context.Context, timeout, retryBase time.Duration, knownPeers []KnownPeer, trigger string, force bool,
 ) roundResult {
 	now := time.Now()
 	routingTable := p.dht.RoutingTable().Size()
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+
+	// Only a backoff or a pending redial skips this round. A connected
+	// peer still gets a ping, but no new attempt in its history.
+	tryConnect := func(
+		id peer.ID, ignoreBackoff bool, dial func() (ConnectionEvent, error),
+	) (attempted bool, err error) {
+		if p.IsConnected(id) {
+			p.retries.forget(id)
+			return true, nil
+		}
+		if _, redialing := p.redials.Load(id); redialing {
+			return false, nil
+		}
+		if !ignoreBackoff && !p.retries.due(id, now) {
+			return false, nil
+		}
+
+		attempt, err := dial()
+		if err != nil {
+			attempt.BackoffUntil = p.retries.failed(id, time.Now(), retryBase, err)
+		} else {
+			p.retries.forget(id)
+		}
+		p.recordAttempt(id, trigger, attempt)
+		return true, err
+	}
 
 	var wg sync.WaitGroup
 	var failuresMu sync.Mutex
@@ -703,9 +771,10 @@ func (p *P2p) connectToKnownPeers(
 			if force {
 				p.ClearBackoff(knownPeer.ID)
 			}
-			attempted, err := p.tryConnect(knownPeer.ID, now, force || knownPeer.Eager, retryBase, func() error {
-				return p.ConnectPeer(ctx, knownPeer.ID)
-			})
+			dial := func() (ConnectionEvent, error) {
+				return p.connectPeer(ctx, knownPeer.ID)
+			}
+			attempted, err := tryConnect(knownPeer.ID, force || knownPeer.Eager, dial)
 			if err != nil {
 				failuresMu.Lock()
 				failures[errorKind(err, knownPeer.ID)]++
@@ -720,6 +789,9 @@ func (p *P2p) connectToKnownPeers(
 	}
 
 	_, bootstrapBefore := p.BootstrapPeersStats()
+	// With too few bootstrap peers our own network may be down. Retry
+	// them each round until enough are reachable to resume backoff.
+	retryAllBootstrap := force || bootstrapBefore < enoughBootstrapPeers
 	lastBootstrapsInfo := p.bootstrapsInfo.Load()
 	bootstrapsInfo := make(map[string]BootstrapPeerDebugInfo)
 	var mu sync.Mutex
@@ -731,21 +803,16 @@ func (p *P2p) connectToKnownPeers(
 		go func() {
 			defer wg.Done()
 
-			// Short of bootstrap peers, each of them is tried every round: the
-			// problem may well be our network. With enough of them connected the
-			// network is evidently fine and it is the peer that is down, so it
-			// waits for its turn like any other.
-			needMore := bootstrapBefore < enoughBootstrapPeers
-			if force || needMore {
+			if retryAllBootstrap {
 				p.ClearBackoff(peerAddr.ID)
 			}
 
-			attempted, err := p.tryConnect(peerAddr.ID, now, force || needMore, retryBase, func() error {
-				// Not p.host: the routed host answers a failed dial with a DHT
-				// lookup of the peer, and the addresses of a bootstrap peer come
-				// from the config, the DHT has nothing to add
-				return p.basicHost.Connect(ctx, peerAddr)
-			})
+			// Bootstrap addresses come from the config. Use the basic host
+			// to avoid a DHT lookup after a failed dial.
+			dial := func() (ConnectionEvent, error) {
+				return connect(ctx, p.basicHost, peerAddr)
+			}
+			attempted, err := tryConnect(peerAddr.ID, retryAllBootstrap, dial)
 
 			var info BootstrapPeerDebugInfo
 			if !attempted {
@@ -792,35 +859,6 @@ func (p *P2p) connectToKnownPeers(
 		took:            time.Since(now),
 		failures:        failures,
 	}
-}
-
-// tryConnect runs connect for a peer that is not connected, provided its turn
-// has come by the schedule or force is set. attempted is false when the
-// schedule held the attempt back or a redial is on the peer; a peer that is
-// connected already counts as attempted with no error.
-func (p *P2p) tryConnect(
-	peerID peer.ID, now time.Time, force bool, retryBase time.Duration, connect func() error,
-) (attempted bool, err error) {
-	if p.IsConnected(peerID) {
-		p.retries.forget(peerID)
-		return true, nil
-	}
-	if _, redialing := p.redials.Load(peerID); redialing {
-		// leave it to the redial, see redialOnDisconnect
-		return false, nil
-	}
-	if !force && !p.retries.due(peerID, now) {
-		return false, nil
-	}
-
-	err = connect()
-	if err != nil {
-		p.retries.failed(peerID, time.Now(), retryBase, err)
-	} else {
-		p.retries.forget(peerID)
-	}
-
-	return true, err
 }
 
 func (p *P2p) pingPeer(ctx context.Context, peerID peer.ID) {

@@ -170,6 +170,7 @@ func (a *Application) Init(ctx context.Context, tunDevice tun.Device) error {
 		return err
 	}
 
+	a.P2p.TrackConnectionHistory(a.isKnownPeer)
 	privKey := p2pHost.Peerstore().PrivKey(p2pHost.ID())
 	a.Conf.SetIdentity(privKey, p2pHost.ID())
 	a.logger.Infof("P2P host initialized. My peer_id: %s", p2pHost.ID().String())

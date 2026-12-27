@@ -28,11 +28,11 @@ const (
 // @Success	200	{array}	entity.KnownPeersResponse
 // @Router		/peers/get_known [GET]
 func (h *Handler) GetKnownPeers(c echo.Context) (err error) {
-	result := h.getKnownPeers()
+	result := h.getKnownPeers(false)
 	return c.JSON(http.StatusOK, result)
 }
 
-func (h *Handler) getKnownPeers() []entity.KnownPeersResponse {
+func (h *Handler) getKnownPeers(includeDebug bool) []entity.KnownPeersResponse {
 	h.conf.RLock()
 	result := make([]entity.KnownPeersResponse, 0, len(h.conf.KnownPeers))
 	peers := make([]string, 0, len(h.conf.KnownPeers))
@@ -44,7 +44,10 @@ func (h *Handler) getKnownPeers() []entity.KnownPeersResponse {
 
 	now := time.Now()
 	for _, peerID := range peers {
-		knownPeer, _ := h.conf.GetPeer(peerID)
+		knownPeer, exists := h.conf.GetPeer(peerID)
+		if !exists {
+			continue
+		}
 
 		id := knownPeer.PeerId()
 		netStats := h.p2p.NetworkStatsForPeer(id)
@@ -76,6 +79,11 @@ func (h *Handler) getKnownPeers() []entity.KnownPeersResponse {
 				ReconnectDebugInfo: *info,
 				Eager:              knownPeer.ReconnectEagerly(now),
 			}
+		}
+		if includeDebug {
+			diagnostics := h.p2p.PeerDiagnostics(id)
+			kpr.ConnectionHistory = diagnostics.History
+			kpr.OmittedConnectionEvents = diagnostics.Omitted
 		}
 		result = append(result, kpr)
 	}
@@ -357,6 +365,7 @@ func (h *Handler) RemovePeer(c echo.Context) (err error) {
 	}
 
 	h.p2p.UnprotectPeer(peerId)
+	h.p2p.ForgetPeerHistory(peerId)
 	h.authStatus.BlockPeer(peerId, knownPeer.DisplayName())
 
 	return c.NoContent(http.StatusOK)

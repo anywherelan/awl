@@ -566,6 +566,12 @@ definitions:
         type: boolean
       connected:
         type: boolean
+      connectionHistory:
+        description: ConnectionHistory is only included in debug/p2p_info, oldest
+          first.
+        items:
+          $ref: '#/definitions/p2p.ConnectionEvent'
+        type: array
       connections:
         items:
           $ref: '#/definitions/p2p.ConnectionInfo'
@@ -596,6 +602,10 @@ definitions:
         $ref: '#/definitions/metrics.Stats'
       networkStatsInIECUnits:
         $ref: '#/definitions/entity.StatsInUnits'
+      omittedConnectionEvents:
+        description: OmittedConnectionEvents counts events between the first and last
+          eight.
+        type: integer
       peerID:
         type: string
       peerstoreAddrs:
@@ -883,12 +893,25 @@ definitions:
     type: object
   p2p.BootstrapPeerDebugInfo:
     properties:
+      connectionHistory:
+        description: ConnectionHistory is only included in debug/p2p_info, oldest
+          first.
+        items:
+          $ref: '#/definitions/p2p.ConnectionEvent'
+        type: array
       connections:
+        description: |-
+          Connections lists the addresses seen when a background round last checked this peer.
+          They may have changed since then.
         items:
           type: string
         type: array
       error:
         type: string
+      omittedConnectionEvents:
+        description: OmittedConnectionEvents counts events between the first and last
+          eight.
+        type: integer
       peerstoreAddrs:
         description: PeerstoreAddrs are the addresses a dial to the peer goes through
         items:
@@ -900,6 +923,58 @@ definitions:
         allOf:
         - $ref: '#/definitions/p2p.ReconnectDebugInfo'
         description: Reconnect is set while the peer cannot be reached
+    type: object
+  p2p.ConnectionEvent:
+    properties:
+      at:
+        type: string
+      backoffUntil:
+        description: BackoffUntil applies to ordinary rounds. An eager or forced retry
+          can run earlier.
+        type: string
+      connectBudget:
+        description: ConnectBudget is the time left until the deadline when Connect
+          started.
+        type: string
+      connectDuration:
+        type: string
+      contextError:
+        type: string
+      direction:
+        enum:
+        - inbound
+        - outbound
+        type: string
+      error:
+        type: string
+      event:
+        enum:
+        - attempt
+        - connected
+        - disconnected
+        - path_changed
+        type: string
+      findPeerDuration:
+        description: A missing duration means the stage was skipped.
+        type: string
+      multiaddr:
+        type: string
+      result:
+        enum:
+        - success
+        - find_peer_failed
+        - connect_failed
+        - peer_connected
+        type: string
+      trigger:
+        enum:
+        - start
+        - periodic
+        - bootstrap_returned
+        - notified
+        - redial
+        - on_demand
+        type: string
     type: object
   p2p.ConnectionInfo:
     properties:

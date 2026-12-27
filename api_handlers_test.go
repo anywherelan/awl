@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"runtime"
@@ -137,11 +138,35 @@ func TestGetKnownPeers_Reconnect(t *testing.T) {
 	// Nobody has told us where to look for it
 	ts.Empty(offline.PeerstoreAddrs)
 
-	// The debug info has the same list of known peers
+	// The UI polls get_known. Only the debug export includes history.
 	debugInfo, err := peer1.api.P2pDebugInfo()
 	ts.NoError(err)
 	ts.Len(debugInfo.KnownPeers, 1)
 	ts.NotNil(debugInfo.KnownPeers[0].Reconnect)
+	ts.NotEmpty(debugInfo.KnownPeers[0].ConnectionHistory)
+	ts.NotEmpty(debugInfo.DHT.BootstrapPeers[ts.bootstrapAddrs[0].ID.String()].ConnectionHistory)
+	ts.Contains(rawAPIResponse(t, peer1, api.GetP2pDebugInfoPath), `"ConnectionHistory"`)
+	ts.NotContains(rawAPIResponse(t, peer1, api.GetKnownPeersPath), `"ConnectionHistory"`)
+
+	ts.NoError(peer1.api.RemovePeer(offlineID.String()))
+	ts.Empty(peer1.app.P2p.PeerDiagnostics(offlineID).History)
+	// A delayed dial to a removed peer must not recreate its history.
+	_ = peer1.app.P2p.ConnectPeer(t.Context(), offlineID)
+	ts.Empty(peer1.app.P2p.PeerDiagnostics(offlineID).History)
+}
+
+func rawAPIResponse(t *testing.T, node TestPeer, path string) string {
+	t.Helper()
+	resp, err := http.Get("http://" + node.app.Api.Address() + path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s: status %d, error %v", path, resp.StatusCode, err)
+	}
+	return string(body)
 }
 
 func TestGetKnownPeers_PeerstoreAddrs(t *testing.T) {

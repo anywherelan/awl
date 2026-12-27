@@ -40,6 +40,7 @@ func TestRedialOnDisconnect(t *testing.T) {
 func TestRedial_FailureIsNotCounted(t *testing.T) {
 	a := newTestP2p(t, nil, "/ip4/127.0.0.1/tcp/0")
 	gone := unreachablePeer(t)
+	a.TrackConnectionHistory(func(id peer.ID) bool { return id == gone.ID })
 	a.Host().Peerstore().AddAddrs(gone.ID, gone.Addrs, peerstore.TempAddrTTL)
 	// What the schedule remembers from before the peer was connected
 	a.retries.failed(gone.ID, time.Now(), time.Hour, errUnreachable)
@@ -56,6 +57,12 @@ func TestRedial_FailureIsNotCounted(t *testing.T) {
 
 	// The next round is to try the peer at once, not after a pause
 	require.True(t, a.retries.due(gone.ID, time.Now()))
+	events := a.PeerDiagnostics(gone.ID).History
+	require.Len(t, events, 1)
+	require.Equal(t, "redial", events[0].Trigger)
+	require.Equal(t, "connect_failed", events[0].Result)
+	require.Nil(t, events[0].FindPeerDuration)
+	require.True(t, events[0].BackoffUntil.IsZero())
 
 	require.Equal(t, failuresBefore+1, metricValue(t, "awl_p2p_redials_total", redialFailure))
 	require.Equal(t, dialsBefore+1, metricValue(t, "awl_p2p_redial_duration_seconds", redialFailure))
@@ -81,6 +88,8 @@ type fakeConn struct {
 }
 
 func (c fakeConn) RemoteMultiaddr() multiaddr.Multiaddr { return c.addr }
+
+func (c fakeConn) IsClosed() bool { return false }
 
 func (c fakeConn) Stat() network.ConnStats {
 	return network.ConnStats{Stats: network.Stats{Direction: c.dir}}
