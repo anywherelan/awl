@@ -3,7 +3,6 @@ package embeds
 import (
 	"bufio"
 	"bytes"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -11,9 +10,7 @@ import (
 
 func checkIsFileEqual(path string, data []byte) bool {
 	stat, err := os.Stat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return false
-	} else if stat.Size() != int64(len(data)) {
+	if err != nil || stat.Size() != int64(len(data)) {
 		return false
 	}
 

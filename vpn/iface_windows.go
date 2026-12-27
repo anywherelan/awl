@@ -11,7 +11,6 @@ import (
 	"github.com/ipfs/go-log/v2"
 	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wireguard/tun"
-	"golang.zx2c4.com/wireguard/windows/elevate"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 )
 
@@ -31,17 +30,9 @@ func init() {
 func newTUN(ifname string, mtu int, prefix, _ netip.Prefix) (tun.Device, error) {
 	logger := log.Logger("awl/vpn")
 
-	var tunDevice tun.Device
-	err := elevate.DoAsSystem(func() error {
-		var err error
-		tunDevice, err = tun.CreateTUNWithRequestedGUID(ifname, WintunGUID, mtu)
-		if err != nil {
-			return fmt.Errorf("create tun: %v", err)
-		}
-		return nil
-	})
+	tunDevice, err := tun.CreateTUNWithRequestedGUID(ifname, WintunGUID, mtu)
 	if err != nil {
-		return nil, fmt.Errorf("do as system: %v", err)
+		return nil, fmt.Errorf("create tun: %w", err)
 	}
 	// Close the freshly created adapter if any later setup step fails, otherwise
 	// the Wintun adapter leaks.

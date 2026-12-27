@@ -1,5 +1,4 @@
-//go:build !linux && !darwin
-// +build !linux,!darwin
+//go:build !linux
 
 package main
 
@@ -11,7 +10,7 @@ import (
 	"github.com/anywherelan/awl/embeds"
 )
 
-func initOSSpecificHacks() {
+func embedTrayIcon() {
 	_, err := embeds.EmbedIcon()
 	if err != nil {
 		fmt.Printf("error: create icon: %v\n", err)

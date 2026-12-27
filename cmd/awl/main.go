@@ -15,6 +15,7 @@ import (
 	"github.com/anywherelan/awl"
 	"github.com/anywherelan/awl/cli"
 	"github.com/anywherelan/awl/config"
+	"github.com/anywherelan/awl/embeds"
 	"github.com/anywherelan/awl/update"
 )
 
@@ -36,7 +37,14 @@ func main() {
 	logger := app.SetupLoggerAndConfig(appType)
 	ctx, ctxCancel := context.WithCancel(context.Background())
 
-	err := app.Init(ctx, nil)
+	err := func() error {
+		release, err := embeds.PrepareWintun()
+		if err != nil {
+			return err
+		}
+		defer release()
+		return app.Init(ctx, nil)
+	}()
 	if err != nil {
 		logger.Errorf("failed to init server: %v", err)
 		// Init may have set the system DNS and routes already: put them back

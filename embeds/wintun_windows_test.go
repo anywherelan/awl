@@ -1,70 +1,156 @@
 //go:build windows
-// +build windows
 
 package embeds
 
 import (
 	"bytes"
-	"io"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
-	"testing/iotest"
+
+	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/windows"
 )
 
-type streamsEqualTest struct {
-	i1     []byte
-	i2     []byte
-	result bool
+func TestPrepareWintun(t *testing.T) {
+	require.NotEmpty(t, wintunDLL)
+	corrupt := bytes.Clone(wintunDLL)
+	corrupt[0] ^= 1
+	for _, tc := range []struct {
+		name string
+		old  []byte
+	}{
+		{"missing", nil},
+		{"truncated", wintunDLL[:len(wintunDLL)/2]},
+		{"corrupt", corrupt},
+		{"old", []byte("old DLL")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "wintun.dll")
+			if tc.old != nil {
+				require.NoError(t, os.WriteFile(path, tc.old, 0600))
+			}
+			file, err := prepareWintun(path, wintunDLL)
+			require.NoError(t, err)
+
+			got, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.True(t, bytes.Equal(wintunDLL, got))
+			// The file returned after replacement must be the one we verified.
+			require.ErrorIs(t, os.WriteFile(path, corrupt, 0600), windows.ERROR_SHARING_VIOLATION)
+			require.Error(t, os.Remove(path))
+			require.NoError(t, file.Close())
+			require.NoError(t, os.Remove(path))
+			entries, err := os.ReadDir(filepath.Dir(path))
+			require.NoError(t, err)
+			require.Empty(t, entries)
+		})
+	}
 }
 
-func streamsEqualByBytesSlices(tests []streamsEqualTest, t *testing.T) {
-	compareStreams := func(r1, r2 io.Reader, test streamsEqualTest, testIndex int, readerType string) {
-		res, err := streamsEqual(r1, r2)
-		if err != nil {
-			t.Error(err)
-		}
-		if res != test.result {
-			t.Errorf("stream equals test %d failed with result: %t; reader type: %s", testIndex+1, res, readerType)
-		}
-	}
+func TestPrepareWintunReusesVerifiedFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "wintun.dll")
+	require.NoError(t, os.WriteFile(path, wintunDLL, 0600))
+	first, err := prepareWintun(path, wintunDLL)
+	require.NoError(t, err)
 
-	for i, test := range tests {
-		r1 := bytes.NewReader(test.i1)
-		r2 := bytes.NewReader(test.i2)
-		compareStreams(r1, r2, test, i, "bytes reader")
-		r1 = bytes.NewReader(test.i1)
-		r2 = bytes.NewReader(test.i2)
-		compareStreams(r1, iotest.OneByteReader(r2), test, i, "oneByteReader")
-	}
+	// The first handle blocks any attempted rewrite, but another check works.
+	second, err := prepareWintun(path, wintunDLL)
+	require.NoError(t, err)
+	require.NoError(t, second.Close())
+	replacement := filepath.Join(dir, "replacement")
+	require.NoError(t, os.WriteFile(replacement, []byte("replacement"), 0600))
+	require.Error(t, os.Rename(replacement, path))
+	require.NoError(t, first.Close())
+	require.NoError(t, os.Rename(replacement, path))
+	require.NoError(t, os.WriteFile(path, nil, 0600))
 }
 
-func TestStreamsEqual1(t *testing.T) {
-	compareTests := []streamsEqualTest{
-		{
-			i1:     []byte("pymq is the greatest developer"),
-			i2:     []byte("pymq is the greatest developer"),
-			result: true,
-		},
-		{
-			i1:     []byte("cat is the greatest cat"),
-			i2:     []byte("pymq is average cat"),
-			result: false,
-		},
-	}
-	streamsEqualByBytesSlices(compareTests, t)
+func TestPrepareWintunRejectsBadEmbed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wintun.dll")
+	file, err := prepareWintun(path, []byte("wrong architecture"))
+	require.ErrorIs(t, err, errWintunChecksum)
+	require.Nil(t, file)
+	require.NoFileExists(t, path)
 }
 
-func TestStreamsEqual2(t *testing.T) {
-	compareTests := []streamsEqualTest{
-		{
-			i1:     []byte("Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua"),
-			i2:     []byte("Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua"),
-			result: true,
-		},
-		{
-			i1:     []byte("Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua"),
-			i2:     []byte("Dorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua"),
-			result: false,
-		},
+func TestPrepareWintunRejectsDirectory(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wintun.dll")
+	require.NoError(t, os.Mkdir(path, 0700))
+	file, err := prepareWintun(path, wintunDLL)
+	require.Error(t, err)
+	require.Nil(t, file)
+	require.DirExists(t, path)
+}
+
+func TestPrepareWintunRejectsSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	path := filepath.Join(dir, "wintun.dll")
+	require.NoError(t, os.WriteFile(target, wintunDLL, 0600))
+	if err := os.Symlink(target, path); errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD) {
+		t.Skip(err)
+	} else {
+		require.NoError(t, err)
 	}
-	streamsEqualByBytesSlices(compareTests, t)
+	_, err := os.Readlink(path)
+	require.NoError(t, err)
+	file, err := prepareWintun(path, wintunDLL)
+	require.ErrorContains(t, err, "Move awl to a new local folder")
+	require.Nil(t, file)
+	_, err = os.Readlink(path)
+	require.NoError(t, err)
+}
+
+func TestVerifyWintunRejectsWrongSize(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wintun.dll")
+	require.NoError(t, os.WriteFile(path, wintunDLL, 0600))
+	file, err := os.Open(path)
+	require.NoError(t, err)
+	defer file.Close()
+	err = verifyWintun(file, wintunSHA256[runtime.GOARCH], len(wintunDLL)+1)
+	require.ErrorIs(t, err, errWintunChecksum)
+}
+
+func TestVerifyWintunReadError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wintun.dll")
+	require.NoError(t, os.WriteFile(path, wintunDLL, 0600))
+	// A write-only handle allows inspecting the file but not hashing it.
+	file, err := os.OpenFile(path, os.O_WRONLY, 0)
+	require.NoError(t, err)
+	defer file.Close()
+	err = verifyWintun(file, wintunSHA256[runtime.GOARCH], len(wintunDLL))
+	require.ErrorIs(t, err, windows.ERROR_ACCESS_DENIED)
+}
+
+func TestPrepareWintunBusyFile(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		flag int
+	}{
+		{"cannot open", os.O_RDWR},
+		{"cannot replace", os.O_RDONLY},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "wintun.dll")
+			old := []byte("old DLL")
+			require.NoError(t, os.WriteFile(path, old, 0600))
+			busy, err := os.OpenFile(path, tc.flag, 0)
+			require.NoError(t, err)
+			defer busy.Close()
+			file, err := prepareWintun(path, wintunDLL)
+			require.Error(t, err)
+			require.Nil(t, file)
+			got, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.Equal(t, old, got)
+			entries, err := os.ReadDir(dir)
+			require.NoError(t, err)
+			require.Len(t, entries, 1)
+		})
+	}
 }

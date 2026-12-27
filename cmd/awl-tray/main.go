@@ -28,7 +28,7 @@ const appType = config.AppTypeAwlTray
 
 var (
 	app    *awl.Application
-	logger *log.ZapEventLogger
+	logger = log.Logger("awl/tray")
 )
 
 func getConfig() (*config.Config, error) {
@@ -112,13 +112,18 @@ func InitServer() (err error) {
 		}
 	}()
 	app = awl.New()
-	// TODO: setup logger in main(), before systray and others
-	//  now we can have panics because of this
-	logger = app.SetupLoggerAndConfig(appType)
+	app.SetupLoggerAndConfig(appType)
 
-	err = app.Init(context.Background(), nil)
+	err = func() error {
+		release, err := embeds.PrepareWintun()
+		if err != nil {
+			return err
+		}
+		defer release()
+		return app.Init(context.Background(), nil)
+	}()
 	if err != nil {
-		return fmt.Errorf("failed to start server: %v", err)
+		return fmt.Errorf("failed to start server: %w", err)
 	}
 	app.Api.SetupFrontend(awl.FrontendStatic())
 
