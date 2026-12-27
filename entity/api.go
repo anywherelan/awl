@@ -110,6 +110,8 @@ type (
 		ConnectionHistory []p2p.ConnectionEvent `json:",omitempty"`
 		// OmittedConnectionEvents counts events between the first and last eight.
 		OmittedConnectionEvents int `json:",omitempty"`
+		// LastHolePunch is the latest direct dial or hole punch result in debug/p2p_info.
+		LastHolePunch *p2p.HolePunchInfo `json:",omitempty"`
 	}
 
 	KnownPeerReconnectInfo struct {

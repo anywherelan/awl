@@ -41,6 +41,7 @@ import (
 	"github.com/libp2p/go-libp2p/p2p/host/eventbus"
 	"github.com/libp2p/go-libp2p/p2p/host/peerstore/pstoremem"
 	rcmgr "github.com/libp2p/go-libp2p/p2p/host/resource-manager"
+	"github.com/libp2p/go-libp2p/p2p/protocol/holepunch"
 
 	"github.com/anywherelan/awl/api"
 	"github.com/anywherelan/awl/awldns"
@@ -542,7 +543,11 @@ func (a *Application) makeP2pHostConfig() p2p.HostConfig {
 			libp2p.EnableRelay(),
 			libp2p.EnableAutoNATv2(),
 			libp2p.ResourceManager(mgr),
-			libp2p.EnableHolePunching(),
+			// WithTracer alone replaces the default Prometheus tracer.
+			libp2p.EnableHolePunching(holepunch.WithMetricsAndEventTracer(
+				holepunch.NewMetricsTracer(holepunch.WithRegisterer(prometheus.DefaultRegisterer)),
+				a.P2p.HolePunchTracer(),
+			)),
 			libp2p.NATPortMap(),
 			libp2p.PrometheusRegisterer(prometheus.DefaultRegisterer),
 		}, a.ExtraLibp2pOpts...),

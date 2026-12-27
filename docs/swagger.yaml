@@ -593,6 +593,11 @@ definitions:
         type: string
       ipAddrV6:
         type: string
+      lastHolePunch:
+        allOf:
+        - $ref: '#/definitions/p2p.HolePunchInfo'
+        description: LastHolePunch is the latest direct dial or hole punch result
+          in debug/p2p_info.
       lastSeen:
         type: string
       name:
@@ -994,6 +999,23 @@ definitions:
         type: boolean
       transient:
         type: boolean
+    type: object
+  p2p.HolePunchInfo:
+    properties:
+      at:
+        type: string
+      duration:
+        type: string
+      error:
+        type: string
+      result:
+        enum:
+        - direct_dial_success
+        - direct_dial_failed
+        - protocol_error
+        - success
+        - failed
+        type: string
     type: object
   p2p.ReconnectDebugInfo:
     properties:

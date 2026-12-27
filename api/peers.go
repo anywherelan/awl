@@ -84,6 +84,7 @@ func (h *Handler) getKnownPeers(includeDebug bool) []entity.KnownPeersResponse {
 			diagnostics := h.p2p.PeerDiagnostics(id)
 			kpr.ConnectionHistory = diagnostics.History
 			kpr.OmittedConnectionEvents = diagnostics.Omitted
+			kpr.LastHolePunch = diagnostics.LastHolePunch
 		}
 		result = append(result, kpr)
 	}

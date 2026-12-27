@@ -14,6 +14,7 @@ import (
 
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/p2p/protocol/holepunch"
 	"github.com/multiformats/go-multiaddr"
 
 	"github.com/anywherelan/awl/api"
@@ -109,6 +110,57 @@ func TestGetP2pDebugInfo_UDPPortInUse(t *testing.T) {
 	ts.Contains(info.DHT.RequestedListenAddresses, quic)
 	ts.NotContains(info.DHT.BoundListenAddresses, quic)
 	ts.Equal(1, strings.Count(string(peer1.app.LogBuffer.Bytes()), "No QUIC listener opened"))
+}
+
+func TestGetP2pDebugInfo_HolePunch(t *testing.T) {
+	ts := NewTestSuite(t)
+	node := ts.NewTestPeer(true)
+	id := ts.bootstrapAddrs[0].ID
+	tracer := node.app.P2p.HolePunchTracer()
+	event := &holepunch.Event{Remote: id, Timestamp: time.Now().UnixNano(), Evt: &holepunch.DirectDialEvt{Success: true}}
+	tracer.Trace(event)
+	snapshot := node.app.P2p.PeerDiagnostics(id).LastHolePunch
+	ts.Nil(snapshot, "a bootstrap peer alone is not a friend")
+	node.app.Conf.UpsertPeer(config.KnownPeer{PeerID: id.String()})
+	for i, tc := range []struct {
+		event  any
+		result string
+	}{
+		{&holepunch.DirectDialEvt{Success: true}, "direct_dial_success"},
+		{&holepunch.DirectDialEvt{Error: "timeout"}, "direct_dial_failed"},
+		{&holepunch.ProtocolErrorEvt{Error: "protocol not supported"}, "protocol_error"},
+		{&holepunch.EndHolePunchEvt{Error: "timeout"}, "failed"},
+		{&holepunch.StartHolePunchEvt{}, "failed"}, // no result yet
+		{&holepunch.EndHolePunchEvt{Success: true, EllapsedTime: time.Second}, "success"},
+	} {
+		event.Timestamp += int64(i + 1)
+		event.Evt = tc.event
+		tracer.Trace(event)
+		info := node.app.P2p.PeerDiagnostics(id).LastHolePunch
+		ts.NotNil(info)
+		ts.Equal(tc.result, info.Result)
+		if tc.result == "protocol_error" {
+			ts.Nil(info.Duration)
+			ts.Equal("protocol not supported", info.Error)
+		}
+	}
+	snapshot = node.app.P2p.PeerDiagnostics(id).LastHolePunch
+	ts.NotNil(snapshot)
+	ts.NotNil(snapshot.Duration)
+	*snapshot.Duration = 0 // must not affect the next export
+	debugInfo, err := node.api.P2pDebugInfo()
+	ts.NoError(err)
+	last := debugInfo.KnownPeers[0].LastHolePunch
+	ts.NotNil(last)
+	ts.Equal("success", last.Result)
+	ts.Empty(last.Error)
+	ts.Equal(time.Second, time.Duration(*last.Duration))
+	ts.Equal(event.Timestamp, last.At.UnixNano())
+	ts.NotContains(rawAPIResponse(t, node, api.GetKnownPeersPath), `"LastHolePunch"`)
+	ts.NoError(node.api.RemovePeer(id.String()))
+	tracer.Trace(event)
+	snapshot = node.app.P2p.PeerDiagnostics(id).LastHolePunch
+	ts.Nil(snapshot)
 }
 
 func TestGetKnownPeers_Reconnect(t *testing.T) {

@@ -131,7 +131,7 @@ type P2p struct {
 	bootstrapPeers   []peer.AddrInfo
 	startedAt        time.Time
 	bootstrapsInfo   atomic.Pointer[map[string]BootstrapPeerDebugInfo]
-	history          peerHistories
+	history          connectionHistory
 
 	// one per TCP transport instance: the main host plus the AutoNAT
 	// dial-back hosts go-libp2p builds from the same transport options

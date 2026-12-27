@@ -8,9 +8,13 @@ import (
 
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/p2p/protocol/holepunch"
 )
 
-const historyHalf = 8
+const (
+	keepFirstEvents = 8
+	keepLastEvents  = 8
+)
 
 type connectionPath uint8
 
@@ -39,23 +43,32 @@ type ConnectionEvent struct {
 	BackoffUntil time.Time `json:",omitzero"`
 }
 
-// PeerDiagnostics is a snapshot for one peer in debug/p2p_info.
-type PeerDiagnostics struct {
-	History []ConnectionEvent
-	Omitted int
+type HolePunchInfo struct {
+	At       time.Time
+	Result   string    `enums:"direct_dial_success,direct_dial_failed,protocol_error,success,failed"`
+	Duration *Duration `json:",omitempty" swaggertype:"string"`
+	Error    string    `json:",omitempty"`
 }
 
-type peerHistories struct {
+// PeerDiagnostics is a snapshot for one peer in debug/p2p_info.
+type PeerDiagnostics struct {
+	History       []ConnectionEvent
+	Omitted       int
+	LastHolePunch *HolePunchInfo
+}
+
+type connectionHistory struct {
 	mu      sync.Mutex
 	isKnown func(peer.ID) bool
 	peers   map[peer.ID]*peerHistory
 }
 
 type peerHistory struct {
-	bootstrap bool
-	path      connectionPath
-	events    []ConnectionEvent
-	omitted   int
+	bootstrap     bool
+	path          connectionPath
+	events        []ConnectionEvent
+	omitted       int
+	lastHolePunch *HolePunchInfo
 }
 
 // TrackConnectionHistory starts recording before Bootstrap. Only the AWL
@@ -70,17 +83,21 @@ func (p *P2p) TrackConnectionHistory(isKnown func(peer.ID) bool) {
 	}
 	h.mu.Unlock()
 	p.SubscribeConnectionEvents(
-		func(n network.Network, c network.Conn) { h.connectionChanged(n, c, true) },
-		func(n network.Network, c network.Conn) { h.connectionChanged(n, c, false) },
+		func(n network.Network, c network.Conn) { h.onConnectionChange(n, c, true) },
+		func(n network.Network, c network.Conn) { h.onConnectionChange(n, c, false) },
 	)
 }
 
+// ForgetPeerHistory drops a removed friend's diagnostics. If the peer
+// is also a bootstrap node, keep its connection events.
 func (p *P2p) ForgetPeerHistory(id peer.ID) {
 	p.history.mu.Lock()
 	defer p.history.mu.Unlock()
-	if ph := p.history.peers[id]; ph != nil && !ph.bootstrap {
-		delete(p.history.peers, id)
+	if ph := p.history.peers[id]; ph != nil && ph.bootstrap {
+		ph.lastHolePunch = nil
+		return
 	}
+	delete(p.history.peers, id)
 }
 
 func (p *P2p) PeerDiagnostics(id peer.ID) PeerDiagnostics {
@@ -98,7 +115,17 @@ func (p *P2p) PeerDiagnostics(id peer.ID) PeerDiagnostics {
 		e.ConnectBudget = cloneDuration(e.ConnectBudget)
 		e.ConnectDuration = cloneDuration(e.ConnectDuration)
 	}
-	return PeerDiagnostics{History: events, Omitted: ph.omitted}
+	info := PeerDiagnostics{History: events, Omitted: ph.omitted}
+	if ph.lastHolePunch != nil {
+		last := *ph.lastHolePunch
+		last.Duration = cloneDuration(last.Duration)
+		info.LastHolePunch = &last
+	}
+	return info
+}
+
+func (p *P2p) HolePunchTracer() holepunch.EventTracer {
+	return &p.history
 }
 
 // recordAttempt reports whether the peer was already connected when the
@@ -116,15 +143,16 @@ func (p *P2p) recordAttempt(id peer.ID, trigger string, attempt ConnectionEvent)
 
 	p.history.mu.Lock()
 	defer p.history.mu.Unlock()
-	if ph := p.history.peerLocked(id); ph != nil {
-		ph.add(attempt)
+	if ph := p.history.trackedPeerLocked(id); ph != nil {
+		ph.addEvent(attempt)
 	}
 	return peerConnected
 }
 
-// Check membership under the same lock as removal so that a late callback
+// trackedPeerLocked creates a friend's history on its first event.
+// Check membership under the same lock as removal so a late callback
 // cannot add the peer back after ForgetPeerHistory.
-func (h *peerHistories) peerLocked(id peer.ID) *peerHistory {
+func (h *connectionHistory) trackedPeerLocked(id peer.ID) *peerHistory {
 	ph := h.peers[id]
 	if ph == nil && h.isKnown != nil && h.isKnown(id) {
 		ph = &peerHistory{}
@@ -133,21 +161,58 @@ func (h *peerHistories) peerLocked(id peer.ID) *peerHistory {
 	return ph
 }
 
-func (h *peerHistories) connectionChanged(n network.Network, c network.Conn, opened bool) {
+func (h *connectionHistory) onConnectionChange(n network.Network, c network.Conn, opened bool) {
 	id := c.RemotePeer()
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if ph := h.peerLocked(id); ph != nil {
+	if ph := h.trackedPeerLocked(id); ph != nil {
 		// The swarm also knows about connections opened before we added this friend.
 		ph.updatePath(c, opened, n.ConnsToPeer(id))
 	}
 }
 
-func (ph *peerHistory) add(event ConnectionEvent) {
+// Trace keeps only completed steps. A failed preliminary dial may be
+// followed by a successful coordinated hole punch or a protocol error.
+func (h *connectionHistory) Trace(evt *holepunch.Event) {
+	info := HolePunchInfo{At: time.Unix(0, evt.Timestamp)}
+	switch e := evt.Evt.(type) {
+	case *holepunch.DirectDialEvt:
+		info.Result = "direct_dial_success"
+		if !e.Success {
+			info.Result = "direct_dial_failed"
+		}
+		info.Duration = new(Duration(e.EllapsedTime))
+		info.Error = shortError(e.Error)
+	case *holepunch.ProtocolErrorEvt:
+		info.Result = "protocol_error"
+		info.Error = shortError(e.Error)
+	case *holepunch.EndHolePunchEvt:
+		info.Result = "success"
+		if !e.Success {
+			info.Result = "failed"
+		}
+		info.Duration = new(Duration(e.EllapsedTime))
+		info.Error = shortError(e.Error)
+	default:
+		return
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	ph := h.trackedPeerLocked(evt.Remote)
+	if ph == nil || (ph.bootstrap && (h.isKnown == nil || !h.isKnown(evt.Remote))) {
+		return
+	}
+	if ph.lastHolePunch == nil || !info.At.Before(ph.lastHolePunch.At) {
+		ph.lastHolePunch = &info
+	}
+}
+
+func (ph *peerHistory) addEvent(event ConnectionEvent) {
 	event.At = time.Now()
-	if len(ph.events) == 2*historyHalf {
+	if len(ph.events) == keepFirstEvents+keepLastEvents {
 		// Keep startup even if an offline peer is retried for hours.
-		ph.events = slices.Delete(ph.events, historyHalf, historyHalf+1)
+		ph.events = slices.Delete(ph.events, keepFirstEvents, keepFirstEvents+1)
 		ph.omitted++
 	}
 	ph.events = append(ph.events, event)
@@ -155,13 +220,13 @@ func (ph *peerHistory) add(event ConnectionEvent) {
 
 func (ph *peerHistory) updatePath(changed network.Conn, opened bool, conns []network.Conn) {
 	previous := ph.path
-	current, via := bestPath(conns)
+	current, via := bestAvailablePath(conns)
 	ph.path = current
 	if previous == current {
 		return
 	}
 	if current == pathOffline {
-		ph.add(ConnectionEvent{Event: "disconnected", Multiaddr: changed.RemoteMultiaddr().String()})
+		ph.addEvent(ConnectionEvent{Event: "disconnected", Multiaddr: changed.RemoteMultiaddr().String()})
 		return
 	}
 
@@ -178,14 +243,16 @@ func (ph *peerHistory) updatePath(changed network.Conn, opened bool, conns []net
 	if previous == pathUnknown || previous == pathOffline {
 		event = "connected"
 	}
-	ph.add(ConnectionEvent{
+	ph.addEvent(ConnectionEvent{
 		Event:     event,
 		Direction: strings.ToLower(via.Stat().Direction.String()),
 		Multiaddr: via.RemoteMultiaddr().String(),
 	})
 }
 
-func bestPath(conns []network.Conn) (connectionPath, network.Conn) {
+// bestAvailablePath reports whether a direct connection is available,
+// regardless of which path an existing stream uses.
+func bestAvailablePath(conns []network.Conn) (connectionPath, network.Conn) {
 	var relay network.Conn
 	for _, c := range conns {
 		if c.IsClosed() {
