@@ -112,6 +112,12 @@ type (
 		OmittedConnectionEvents int `json:",omitempty"`
 		// LastHolePunch is the latest direct dial or hole punch result in debug/p2p_info.
 		LastHolePunch *p2p.HolePunchInfo `json:",omitempty"`
+		// LastStatusExchangeSuccessAt is the time of the last successful exchange in either direction, only in debug/p2p_info.
+		LastStatusExchangeSuccessAt *time.Time `json:",omitempty"`
+		// LastStatusExchangeError is the latest failure since the last success, only in debug/p2p_info.
+		LastStatusExchangeError string `json:",omitempty"`
+		// LastStatusExchangeErrorAt is when that failed exchange finished, only in debug/p2p_info.
+		LastStatusExchangeErrorAt *time.Time `json:",omitempty"`
 	}
 
 	KnownPeerReconnectInfo struct {

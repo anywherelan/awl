@@ -600,6 +600,18 @@ definitions:
           in debug/p2p_info.
       lastSeen:
         type: string
+      lastStatusExchangeError:
+        description: LastStatusExchangeError is the latest failure since the last
+          success, only in debug/p2p_info.
+        type: string
+      lastStatusExchangeErrorAt:
+        description: LastStatusExchangeErrorAt is when that failed exchange finished,
+          only in debug/p2p_info.
+        type: string
+      lastStatusExchangeSuccessAt:
+        description: LastStatusExchangeSuccessAt is the time of the last successful
+          exchange in either direction, only in debug/p2p_info.
+        type: string
       name:
         description: 'Deprecated: use DisplayName instead'
         type: string

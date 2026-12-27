@@ -237,6 +237,42 @@ func TestGetKnownPeers_PeerstoreAddrs(t *testing.T) {
 	}
 }
 
+func TestGetP2pDebugInfo_StatusExchange(t *testing.T) {
+	ts := NewTestSuite(t)
+	a, b := ts.NewTestPeer(true), ts.NewTestPeer(true)
+	id := b.app.P2p.PeerID()
+	ts.NoError(a.app.P2p.Host().Connect(t.Context(), peer.AddrInfo{ID: id, Addrs: b.app.P2p.AnnouncedAs()}))
+	known := config.KnownPeer{PeerID: b.PeerID(), Confirmed: true}
+	a.app.Conf.UpsertPeer(known)
+	// B does not know A yet, so the exchange cannot complete.
+	start := time.Now()
+	ts.Error(a.app.AuthStatus.ExchangeNewStatusInfo(t.Context(), id, known))
+	info, err := a.api.P2pDebugInfo()
+	ts.NoError(err)
+	ts.Nil(info.KnownPeers[0].LastStatusExchangeSuccessAt)
+	ts.NotEmpty(info.KnownPeers[0].LastStatusExchangeError)
+	ts.NotNil(info.KnownPeers[0].LastStatusExchangeErrorAt)
+	ts.WithinRange(*info.KnownPeers[0].LastStatusExchangeErrorAt, start, time.Now())
+	ts.NotContains(rawAPIResponse(t, a, api.GetKnownPeersPath), "LastStatusExchange")
+
+	b.app.Conf.UpsertPeer(config.KnownPeer{PeerID: a.PeerID(), Confirmed: true})
+	ts.NoError(a.app.AuthStatus.ExchangeNewStatusInfo(t.Context(), id, known))
+	info, err = a.api.P2pDebugInfo()
+	ts.NoError(err)
+	ts.NotNil(info.KnownPeers[0].LastStatusExchangeSuccessAt)
+	ts.Empty(info.KnownPeers[0].LastStatusExchangeError)
+	ts.Nil(info.KnownPeers[0].LastStatusExchangeErrorAt)
+	raw := rawAPIResponse(t, a, api.GetP2pDebugInfoPath)
+	ts.Contains(raw, `"LastStatusExchangeSuccessAt"`)
+	ts.NotContains(raw, "LastStatusExchangeError")
+	ts.NotContains(rawAPIResponse(t, a, api.GetKnownPeersPath), "LastStatusExchange")
+	ts.NoError(a.api.RemovePeer(b.PeerID()))
+	ts.NotZero(a.app.AuthStatus.LastStatusExchange(id).LastSuccessAt)
+	info, err = a.api.P2pDebugInfo()
+	ts.NoError(err)
+	ts.Empty(info.KnownPeers)
+}
+
 func TestGetDebugLog(t *testing.T) {
 	ts := NewTestSuite(t)
 

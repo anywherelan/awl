@@ -85,6 +85,14 @@ func (h *Handler) getKnownPeers(includeDebug bool) []entity.KnownPeersResponse {
 			kpr.ConnectionHistory = diagnostics.History
 			kpr.OmittedConnectionEvents = diagnostics.Omitted
 			kpr.LastHolePunch = diagnostics.LastHolePunch
+			status := h.authStatus.LastStatusExchange(id)
+			if !status.LastSuccessAt.IsZero() {
+				kpr.LastStatusExchangeSuccessAt = &status.LastSuccessAt
+			}
+			if status.LastError != "" {
+				kpr.LastStatusExchangeError = status.LastError
+				kpr.LastStatusExchangeErrorAt = &status.LastErrorAt
+			}
 		}
 		result = append(result, kpr)
 	}
