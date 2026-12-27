@@ -12,7 +12,6 @@ import (
 	"strings"
 
 	"github.com/ncruces/zenity"
-	"github.com/skratchdot/open-golang/open"
 
 	"github.com/anywherelan/awl/config"
 )
@@ -33,14 +32,6 @@ func initOSSpecificHacks() {
 	if err != nil {
 		fmt.Printf("error: `ifconfig lo0 alias %s up`: %v\n", config.AdminHttpServerIP, err)
 	}
-}
-
-func openURL(input string) error {
-	return open.Run(input)
-}
-
-func getRealUserID() (uint32, bool) {
-	return 0, false
 }
 
 // exitIfTranslocated asks the user to move the app to Applications and exits, if the app runs translocated.
