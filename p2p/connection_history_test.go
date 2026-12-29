@@ -87,6 +87,20 @@ func TestConnectionHistoryPath(t *testing.T) {
 	require.Empty(t, lostRelay.events)
 }
 
+func TestConnectionHistoryAlreadyConnectedBootstrap(t *testing.T) {
+	const listen = "/ip4/127.0.0.1/tcp/0"
+	bootstrap := newTestP2p(t, nil, listen)
+	a := newTestP2pWithBootstrap(t, nil, listen, []peer.AddrInfo{addrInfo(bootstrap)})
+	conn := connectTCP(t, a, bootstrap, "/ip4/127.0.0.1")
+
+	a.TrackConnectionHistory(func(peer.ID) bool { return false })
+	events := a.BootstrapPeersStatsDetailed()[bootstrap.PeerID().String()].ConnectionHistory
+	require.Len(t, events, 1)
+	require.Equal(t, "connected", events[0].Event)
+	require.Equal(t, "outbound", events[0].Direction)
+	require.Equal(t, conn.RemoteMultiaddr().String(), events[0].Multiaddr)
+}
+
 func TestConnectionHistoryEarlyBootstrap(t *testing.T) {
 	dead := unreachablePeer(t)
 	a := newTestP2pWithBootstrap(t, nil, "/ip4/127.0.0.1/tcp/0", []peer.AddrInfo{dead})

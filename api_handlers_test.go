@@ -16,6 +16,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/p2p/protocol/holepunch"
 	"github.com/multiformats/go-multiaddr"
+	"github.com/stretchr/testify/assert"
 
 	"github.com/anywherelan/awl/api"
 	"github.com/anywherelan/awl/config"
@@ -190,13 +191,20 @@ func TestGetKnownPeers_Reconnect(t *testing.T) {
 	// Nobody has told us where to look for it
 	ts.Empty(offline.PeerstoreAddrs)
 
+	// The first reconnect can run while a bootstrap peer is still dialing.
+	ts.EventuallyWithT(func(c *assert.CollectT) {
+		info, err := peer1.api.P2pDebugInfo()
+		if !assert.NoError(c, err) || !assert.Len(c, info.KnownPeers, 1) {
+			return
+		}
+		assert.NotNil(c, info.KnownPeers[0].Reconnect)
+		assert.NotEmpty(c, info.KnownPeers[0].ConnectionHistory)
+		for _, boot := range ts.bootstrapAddrs {
+			assert.NotEmpty(c, info.DHT.BootstrapPeers[boot.ID.String()].ConnectionHistory, "bootstrap peer %s", boot.ID)
+		}
+	}, 10*time.Second, 100*time.Millisecond)
+
 	// The UI polls get_known. Only the debug export includes history.
-	debugInfo, err := peer1.api.P2pDebugInfo()
-	ts.NoError(err)
-	ts.Len(debugInfo.KnownPeers, 1)
-	ts.NotNil(debugInfo.KnownPeers[0].Reconnect)
-	ts.NotEmpty(debugInfo.KnownPeers[0].ConnectionHistory)
-	ts.NotEmpty(debugInfo.DHT.BootstrapPeers[ts.bootstrapAddrs[0].ID.String()].ConnectionHistory)
 	ts.Contains(rawAPIResponse(t, peer1, api.GetP2pDebugInfoPath), `"ConnectionHistory"`)
 	ts.NotContains(rawAPIResponse(t, peer1, api.GetKnownPeersPath), `"ConnectionHistory"`)
 

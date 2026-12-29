@@ -86,6 +86,14 @@ func (p *P2p) TrackConnectionHistory(isKnown func(peer.ID) bool) {
 		func(n network.Network, c network.Conn) { h.onConnectionChange(n, c, true) },
 		func(n network.Network, c network.Conn) { h.onConnectionChange(n, c, false) },
 	)
+
+	// The DHT can connect to bootstrap peers before InitHost returns.
+	// Subscribe first so we miss no new connections. updatePath ignores
+	// a path already recorded by the callback.
+	n := p.host.Network()
+	for _, c := range n.Conns() {
+		h.onConnectionChange(n, c, true)
+	}
 }
 
 // ForgetPeerHistory drops a removed friend's diagnostics. If the peer
