@@ -4,13 +4,19 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/p2p/protocol/holepunch"
+	"github.com/multiformats/go-multiaddr"
+	"github.com/stretchr/testify/assert"
 
 	"github.com/anywherelan/awl/api"
 	"github.com/anywherelan/awl/config"
@@ -59,14 +65,103 @@ func TestGetP2pDebugInfo(t *testing.T) {
 
 	peer1 := ts.NewTestPeer(false)
 
+	start := time.Now()
 	debugInfo, err := peer1.api.P2pDebugInfo()
 	ts.NoError(err)
 	ts.NotEmpty(debugInfo.General.Version)
 	ts.NotEmpty(debugInfo.General.Uptime)
+	ts.WithinRange(debugInfo.General.CapturedAt, start, time.Now())
+	ts.Equal(runtime.GOOS, debugInfo.General.OS)
+	ts.Equal(runtime.GOARCH, debugInfo.General.Arch)
+	ts.Equal(runtime.Version(), debugInfo.General.GoVersion)
+	ts.Equal("awl", debugInfo.General.AppType)
 	ts.GreaterOrEqual(debugInfo.Connections.ConnectedPeersCount, 0)
 	ts.GreaterOrEqual(debugInfo.Connections.OpenConnectionsCount, 0)
 	ts.GreaterOrEqual(debugInfo.Connections.OpenStreamsCount, int64(0))
 	ts.NotEmpty(debugInfo.DHT.Reachability)
+	ts.Equal([]string{"/ip4/127.0.0.1/tcp/0", "/ip4/127.0.0.1/udp/0/quic-v1"}, debugInfo.DHT.RequestedListenAddresses)
+	host := peer1.app.P2p.Host()
+	bound := host.Network().ListenAddresses()
+	ts.Len(debugInfo.DHT.BoundListenAddresses, len(bound))
+	for _, addr := range bound {
+		ts.Contains(debugInfo.DHT.BoundListenAddresses, addr.String())
+	}
+	announced := host.Addrs()
+	ts.Len(debugInfo.DHT.ListenAddress, len(announced))
+	for _, addr := range announced {
+		ts.Contains(debugInfo.DHT.ListenAddress, addr.String())
+	}
+	ts.NotContains(string(peer1.app.LogBuffer.Bytes()), "No QUIC listener opened")
+}
+
+func TestGetP2pDebugInfo_UDPPortInUse(t *testing.T) {
+	ts := NewTestSuite(t)
+	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	ts.NoError(err)
+	defer udp.Close()
+
+	// libp2p still starts when only the TCP listener can open.
+	quic := fmt.Sprintf("/ip4/127.0.0.1/udp/%d/quic-v1", udp.LocalAddr().(*net.UDPAddr).Port)
+	peer1 := ts.newTestPeerWithConfig(false, []multiaddr.Multiaddr{
+		multiaddr.StringCast("/ip4/127.0.0.1/tcp/0"),
+		multiaddr.StringCast(quic),
+	}, nil, nil, nil)
+	info, err := peer1.api.P2pDebugInfo()
+	ts.NoError(err)
+	ts.Contains(info.DHT.RequestedListenAddresses, quic)
+	ts.NotContains(info.DHT.BoundListenAddresses, quic)
+	ts.Equal(1, strings.Count(string(peer1.app.LogBuffer.Bytes()), "No QUIC listener opened"))
+}
+
+func TestGetP2pDebugInfo_HolePunch(t *testing.T) {
+	ts := NewTestSuite(t)
+	node := ts.NewTestPeer(true)
+	id := ts.bootstrapAddrs[0].ID
+	tracer := node.app.P2p.HolePunchTracer()
+	event := &holepunch.Event{Remote: id, Timestamp: time.Now().UnixNano(), Evt: &holepunch.DirectDialEvt{Success: true}}
+	tracer.Trace(event)
+	snapshot := node.app.P2p.PeerDiagnostics(id).LastHolePunch
+	ts.Nil(snapshot, "a bootstrap peer alone is not a friend")
+	node.app.Conf.UpsertPeer(config.KnownPeer{PeerID: id.String()})
+	for i, tc := range []struct {
+		event  any
+		result string
+	}{
+		{&holepunch.DirectDialEvt{Success: true}, "direct_dial_success"},
+		{&holepunch.DirectDialEvt{Error: "timeout"}, "direct_dial_failed"},
+		{&holepunch.ProtocolErrorEvt{Error: "protocol not supported"}, "protocol_error"},
+		{&holepunch.EndHolePunchEvt{Error: "timeout"}, "failed"},
+		{&holepunch.StartHolePunchEvt{}, "failed"}, // no result yet
+		{&holepunch.EndHolePunchEvt{Success: true, EllapsedTime: time.Second}, "success"},
+	} {
+		event.Timestamp += int64(i + 1)
+		event.Evt = tc.event
+		tracer.Trace(event)
+		info := node.app.P2p.PeerDiagnostics(id).LastHolePunch
+		ts.NotNil(info)
+		ts.Equal(tc.result, info.Result)
+		if tc.result == "protocol_error" {
+			ts.Nil(info.Duration)
+			ts.Equal("protocol not supported", info.Error)
+		}
+	}
+	snapshot = node.app.P2p.PeerDiagnostics(id).LastHolePunch
+	ts.NotNil(snapshot)
+	ts.NotNil(snapshot.Duration)
+	*snapshot.Duration = 0 // must not affect the next export
+	debugInfo, err := node.api.P2pDebugInfo()
+	ts.NoError(err)
+	last := debugInfo.KnownPeers[0].LastHolePunch
+	ts.NotNil(last)
+	ts.Equal("success", last.Result)
+	ts.Empty(last.Error)
+	ts.Equal(time.Second, time.Duration(*last.Duration))
+	ts.Equal(event.Timestamp, last.At.UnixNano())
+	ts.NotContains(rawAPIResponse(t, node, api.GetKnownPeersPath), `"LastHolePunch"`)
+	ts.NoError(node.api.RemovePeer(id.String()))
+	tracer.Trace(event)
+	snapshot = node.app.P2p.PeerDiagnostics(id).LastHolePunch
+	ts.Nil(snapshot)
 }
 
 func TestGetKnownPeers_Reconnect(t *testing.T) {
@@ -96,11 +191,42 @@ func TestGetKnownPeers_Reconnect(t *testing.T) {
 	// Nobody has told us where to look for it
 	ts.Empty(offline.PeerstoreAddrs)
 
-	// The debug info has the same list of known peers
-	debugInfo, err := peer1.api.P2pDebugInfo()
-	ts.NoError(err)
-	ts.Len(debugInfo.KnownPeers, 1)
-	ts.NotNil(debugInfo.KnownPeers[0].Reconnect)
+	// The first reconnect can run while a bootstrap peer is still dialing.
+	ts.EventuallyWithT(func(c *assert.CollectT) {
+		info, err := peer1.api.P2pDebugInfo()
+		if !assert.NoError(c, err) || !assert.Len(c, info.KnownPeers, 1) {
+			return
+		}
+		assert.NotNil(c, info.KnownPeers[0].Reconnect)
+		assert.NotEmpty(c, info.KnownPeers[0].ConnectionHistory)
+		for _, boot := range ts.bootstrapAddrs {
+			assert.NotEmpty(c, info.DHT.BootstrapPeers[boot.ID.String()].ConnectionHistory, "bootstrap peer %s", boot.ID)
+		}
+	}, 10*time.Second, 100*time.Millisecond)
+
+	// The UI polls get_known. Only the debug export includes history.
+	ts.Contains(rawAPIResponse(t, peer1, api.GetP2pDebugInfoPath), `"ConnectionHistory"`)
+	ts.NotContains(rawAPIResponse(t, peer1, api.GetKnownPeersPath), `"ConnectionHistory"`)
+
+	ts.NoError(peer1.api.RemovePeer(offlineID.String()))
+	ts.Empty(peer1.app.P2p.PeerDiagnostics(offlineID).History)
+	// A delayed dial to a removed peer must not recreate its history.
+	_ = peer1.app.P2p.ConnectPeer(t.Context(), offlineID)
+	ts.Empty(peer1.app.P2p.PeerDiagnostics(offlineID).History)
+}
+
+func rawAPIResponse(t *testing.T, node TestPeer, path string) string {
+	t.Helper()
+	resp, err := http.Get("http://" + node.app.Api.Address() + path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s: status %d, error %v", path, resp.StatusCode, err)
+	}
+	return string(body)
 }
 
 func TestGetKnownPeers_PeerstoreAddrs(t *testing.T) {
@@ -117,6 +243,42 @@ func TestGetKnownPeers_PeerstoreAddrs(t *testing.T) {
 	for _, addr := range peer2.app.P2p.AnnouncedAs() {
 		ts.Contains(knownPeers[0].PeerstoreAddrs, addr.String())
 	}
+}
+
+func TestGetP2pDebugInfo_StatusExchange(t *testing.T) {
+	ts := NewTestSuite(t)
+	a, b := ts.NewTestPeer(true), ts.NewTestPeer(true)
+	id := b.app.P2p.PeerID()
+	ts.NoError(a.app.P2p.Host().Connect(t.Context(), peer.AddrInfo{ID: id, Addrs: b.app.P2p.AnnouncedAs()}))
+	known := config.KnownPeer{PeerID: b.PeerID(), Confirmed: true}
+	a.app.Conf.UpsertPeer(known)
+	// B does not know A yet, so the exchange cannot complete.
+	start := time.Now()
+	ts.Error(a.app.AuthStatus.ExchangeNewStatusInfo(t.Context(), id, known))
+	info, err := a.api.P2pDebugInfo()
+	ts.NoError(err)
+	ts.Nil(info.KnownPeers[0].LastStatusExchangeSuccessAt)
+	ts.NotEmpty(info.KnownPeers[0].LastStatusExchangeError)
+	ts.NotNil(info.KnownPeers[0].LastStatusExchangeErrorAt)
+	ts.WithinRange(*info.KnownPeers[0].LastStatusExchangeErrorAt, start, time.Now())
+	ts.NotContains(rawAPIResponse(t, a, api.GetKnownPeersPath), "LastStatusExchange")
+
+	b.app.Conf.UpsertPeer(config.KnownPeer{PeerID: a.PeerID(), Confirmed: true})
+	ts.NoError(a.app.AuthStatus.ExchangeNewStatusInfo(t.Context(), id, known))
+	info, err = a.api.P2pDebugInfo()
+	ts.NoError(err)
+	ts.NotNil(info.KnownPeers[0].LastStatusExchangeSuccessAt)
+	ts.Empty(info.KnownPeers[0].LastStatusExchangeError)
+	ts.Nil(info.KnownPeers[0].LastStatusExchangeErrorAt)
+	raw := rawAPIResponse(t, a, api.GetP2pDebugInfoPath)
+	ts.Contains(raw, `"LastStatusExchangeSuccessAt"`)
+	ts.NotContains(raw, "LastStatusExchangeError")
+	ts.NotContains(rawAPIResponse(t, a, api.GetKnownPeersPath), "LastStatusExchange")
+	ts.NoError(a.api.RemovePeer(b.PeerID()))
+	ts.NotZero(a.app.AuthStatus.LastStatusExchange(id).LastSuccessAt)
+	info, err = a.api.P2pDebugInfo()
+	ts.NoError(err)
+	ts.Empty(info.KnownPeers)
 }
 
 func TestGetDebugLog(t *testing.T) {

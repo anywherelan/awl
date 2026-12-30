@@ -28,6 +28,7 @@ import (
 	dssync "github.com/ipfs/go-datastore/sync"
 	"github.com/ipfs/go-log/v2"
 	"github.com/libp2p/go-libp2p-kad-dht"
+	"github.com/multiformats/go-multiaddr"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -40,6 +41,7 @@ import (
 	"github.com/libp2p/go-libp2p/p2p/host/eventbus"
 	"github.com/libp2p/go-libp2p/p2p/host/peerstore/pstoremem"
 	rcmgr "github.com/libp2p/go-libp2p/p2p/host/resource-manager"
+	"github.com/libp2p/go-libp2p/p2p/protocol/holepunch"
 
 	"github.com/anywherelan/awl/api"
 	"github.com/anywherelan/awl/awldns"
@@ -169,10 +171,15 @@ func (a *Application) Init(ctx context.Context, tunDevice tun.Device) error {
 		return err
 	}
 
+	a.P2p.TrackConnectionHistory(a.isKnownPeer)
 	privKey := p2pHost.Peerstore().PrivKey(p2pHost.ID())
 	a.Conf.SetIdentity(privKey, p2pHost.ID())
 	a.logger.Infof("P2P host initialized. My peer_id: %s", p2pHost.ID().String())
-	a.logger.Infof("P2P listening on addresses: %v", p2pHost.Addrs())
+	a.logger.Infof("P2P announced addresses: %v", p2pHost.Addrs())
+	requested, bound := a.P2p.ListenAddresses()
+	if hasQUICListener(requested) && !hasQUICListener(bound) {
+		a.logger.Warnf("No QUIC listener opened. Requested %v, listening on %v", requested, bound)
+	}
 	if prefix := a.Conf.VPNPrefix(); prefix.IsValid() {
 		derived, ok := a.Conf.DerivedVPNAddr()
 		if ok && derived != prefix.Addr() {
@@ -485,6 +492,19 @@ func (a *Application) socketMarker() service.SocketMarker {
 	return a.NetManager
 }
 
+func hasQUICListener(addrs []multiaddr.Multiaddr) bool {
+	for _, addr := range addrs {
+		if len(addr) == 0 {
+			continue
+		}
+		switch addr[len(addr)-1].Protocol().Code {
+		case multiaddr.P_QUIC_V1, multiaddr.P_QUIC:
+			return true
+		}
+	}
+	return false
+}
+
 func (a *Application) makeP2pHostConfig() p2p.HostConfig {
 	// TODO: use persistent datastore. Check out badger2. Old badger datastore constantly use disk io
 	peerstore, err := pstoremem.NewPeerstore()
@@ -523,7 +543,11 @@ func (a *Application) makeP2pHostConfig() p2p.HostConfig {
 			libp2p.EnableRelay(),
 			libp2p.EnableAutoNATv2(),
 			libp2p.ResourceManager(mgr),
-			libp2p.EnableHolePunching(),
+			// WithTracer alone replaces the default Prometheus tracer.
+			libp2p.EnableHolePunching(holepunch.WithMetricsAndEventTracer(
+				holepunch.NewMetricsTracer(holepunch.WithRegisterer(prometheus.DefaultRegisterer)),
+				a.P2p.HolePunchTracer(),
+			)),
 			libp2p.NATPortMap(),
 			libp2p.PrometheusRegisterer(prometheus.DefaultRegisterer),
 		}, a.ExtraLibp2pOpts...),

@@ -103,13 +103,13 @@ func (p *P2p) redial(ctx context.Context, peerID peer.ID, delay time.Duration, i
 
 	dialCtx, cancel := context.WithTimeout(ctx, redialTimeout)
 	defer cancel()
-	start := time.Now()
 	// Unlike ConnectPeer, no DHT lookup: we were connected a moment ago, the DHT
 	// cannot know anything newer than the addresses still in the peerstore.
 	// Not p.host either: the routed host would answer a failed dial with a
 	// lookup. If these addresses do not work, the next round is to find out.
-	err := p.basicHost.Connect(dialCtx, peer.AddrInfo{ID: peerID})
-	took := time.Since(start)
+	attempt, err := connect(dialCtx, p.basicHost, peer.AddrInfo{ID: peerID})
+	took := time.Duration(*attempt.ConnectDuration)
+	peerConnected := p.recordAttempt(peerID, "redial", attempt)
 	var result string
 	switch {
 	case err == nil:
@@ -118,7 +118,7 @@ func (p *P2p) redial(ctx context.Context, peerID peer.ID, delay time.Duration, i
 	case ctx.Err() != nil:
 		// it is us shutting down
 		return
-	case p.IsConnected(peerID):
+	case peerConnected:
 		// not a failure to report: the peer has dialed us meanwhile
 		result = redialPeerConnected
 	default:

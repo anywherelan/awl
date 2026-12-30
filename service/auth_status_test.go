@@ -9,10 +9,13 @@ import (
 	"io"
 	"maps"
 	"slices"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ipfs/go-log/v2"
 	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/event"
@@ -22,6 +25,8 @@ import (
 	libp2pProtocol "github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/libp2p/go-libp2p/p2p/host/eventbus"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/anywherelan/awl/awlevent"
 	"github.com/anywherelan/awl/config"
@@ -49,6 +54,11 @@ func TestBackgroundExchangesSkipDisconnectedPeers(t *testing.T) {
 
 	auth.ExchangeStatusInfoWithAllKnownPeers(t.Context())
 	require.Equal(t, []peer.ID{online}, p2p.reached)
+	status := auth.LastStatusExchange(online)
+	require.Zero(t, status.LastSuccessAt)
+	require.NotZero(t, status.LastErrorAt)
+	require.Equal(t, "outbound: connecting: no network", status.LastError)
+	require.Zero(t, auth.LastStatusExchange(offline))
 
 	p2p.reached = nil
 	auth.retryAuthRequests(t.Context())
@@ -111,9 +121,92 @@ func TestUnreadRequests(t *testing.T) {
 				_, err = stream.Read(make([]byte, 1))
 				require.ErrorIs(t, err, io.EOF)
 				require.Equal(t, want, requestsDropped(t, r.request, tc.reason))
+				if r.request == "status" {
+					status := auth.LastStatusExchange(client.ID())
+					require.Zero(t, status.LastSuccessAt)
+					require.NotZero(t, status.LastErrorAt)
+					require.Contains(t, status.LastError, "inbound: receiving status info")
+				}
 			})
 		}
 	}
+}
+
+type failedReplyStream struct{ network.Stream }
+
+func (failedReplyStream) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestStatusReplyFailure(t *testing.T) {
+	server, client := newTestHost(t), newTestHost(t)
+	t.Setenv(config.AppDataDirEnvKey, t.TempDir())
+	conf := config.NewConfig(config.AppTypeAwl, eventbus.NewBus())
+	t.Cleanup(conf.Close)
+	conf.UpsertPeer(config.KnownPeer{PeerID: client.ID().String()})
+	auth := NewAuthStatus(&recordingP2p{}, conf, eventbus.NewBus())
+	core, logs := observer.New(zap.DebugLevel)
+	auth.logger = &log.ZapEventLogger{SugaredLogger: *zap.New(core).Sugar()}
+	server.SetStreamHandler(protocol.GetStatusMethod, func(stream network.Stream) {
+		auth.StatusStreamHandler(failedReplyStream{stream})
+	})
+	require.NoError(t, client.Connect(t.Context(), peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()}))
+	stream, err := client.NewStream(t.Context(), server.ID(), protocol.GetStatusMethod)
+	require.NoError(t, err)
+	defer stream.Close()
+	require.NoError(t, stream.SetDeadline(time.Now().Add(5*time.Second)))
+	require.NoError(t, protocol.SendStatus(stream, protocol.PeerStatusInfo{Name: "received"}))
+	_, err = protocol.ReceiveStatus(stream)
+	require.ErrorIs(t, err, io.EOF)
+
+	stored, _ := conf.GetPeer(client.ID().String())
+	require.Equal(t, "received", stored.Name)
+	status := auth.LastStatusExchange(client.ID())
+	require.Zero(t, status.LastSuccessAt)
+	require.NotZero(t, status.LastErrorAt)
+	require.Contains(t, status.LastError, "inbound: sending status reply")
+	require.Zero(t, logs.FilterMessageSnippet("successfully exchanged").Len())
+}
+
+func TestStatusExchangeResults(t *testing.T) {
+	t.Setenv(config.AppDataDirEnvKey, t.TempDir())
+	conf := config.NewConfig(config.AppTypeAwl, eventbus.NewBus())
+	t.Cleanup(conf.Close)
+	id := newTestPeerID(t)
+	known := config.KnownPeer{PeerID: id.String()}
+	auth := NewAuthStatus(&recordingP2p{}, conf, eventbus.NewBus())
+	now := time.Now()
+	auth.now = func() time.Time { return now }
+	core, logs := observer.New(zap.DebugLevel)
+	auth.logger = &log.ZapEventLogger{SugaredLogger: *zap.New(core).Sugar()}
+	var wg sync.WaitGroup
+	for _, direction := range []string{"inbound", "outbound"} {
+		wg.Go(func() { auth.recordStatusExchange(id, known, direction, nil) })
+	}
+	wg.Wait()
+	success := now
+	require.Equal(t, StatusExchange{LastSuccessAt: success}, auth.LastStatusExchange(id))
+
+	now = now.Add(time.Minute)
+	auth.recordStatusExchange(id, known, "inbound", io.EOF)
+	require.Equal(t, StatusExchange{
+		LastSuccessAt: success,
+		LastErrorAt:   now,
+		LastError:     "inbound: EOF",
+	}, auth.LastStatusExchange(id))
+
+	now = now.Add(time.Minute)
+	failure := strings.Repeat("dial backoff\n", 50) + "connection refused"
+	auth.recordStatusExchange(id, known, "outbound", errors.New(failure))
+	require.Equal(t, StatusExchange{
+		LastSuccessAt: success,
+		LastErrorAt:   now,
+		LastError:     "outbound: " + failure,
+	}, auth.LastStatusExchange(id))
+
+	now = now.Add(time.Minute)
+	auth.recordStatusExchange(id, known, "outbound", nil)
+	require.Equal(t, StatusExchange{LastSuccessAt: now}, auth.LastStatusExchange(id))
+	require.Equal(t, 1, logs.FilterLevelExact(zap.InfoLevel).Len())
+	require.Equal(t, 2, logs.FilterLevelExact(zap.DebugLevel).Len())
 }
 
 // TestIngoingAuthsQueue: requests waiting for a manual accept are limited to

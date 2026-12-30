@@ -56,14 +56,15 @@ type P2p interface {
 }
 
 type AuthStatus struct {
-	ingoingAuths  map[peer.ID]ingoingAuth
-	outgoingAuths map[peer.ID]protocol.AuthPeer
-	authsLock     sync.RWMutex
-	logger        *log.ZapEventLogger
-	p2p           P2p
-	conf          *config.Config
-	authsEmitter  awlevent.Emitter
-	inviteEmitter awlevent.Emitter
+	ingoingAuths    map[peer.ID]ingoingAuth
+	outgoingAuths   map[peer.ID]protocol.AuthPeer
+	statusExchanges map[peer.ID]StatusExchange
+	authsLock       sync.RWMutex
+	logger          *log.ZapEventLogger
+	p2p             P2p
+	conf            *config.Config
+	authsEmitter    awlevent.Emitter
+	inviteEmitter   awlevent.Emitter
 	// now is time.Now, replaced in tests
 	now func() time.Time
 }
@@ -73,6 +74,14 @@ type ingoingAuth struct {
 	protocol.AuthPeer
 	// lastRequest is when the peer last sent the request
 	lastRequest time.Time
+}
+
+// StatusExchange tracks both directions for one peer during this run.
+// A success clears the previous error and its timestamp.
+type StatusExchange struct {
+	LastSuccessAt time.Time
+	LastErrorAt   time.Time
+	LastError     string
 }
 
 func NewAuthStatus(p2pService P2p, conf *config.Config, eventbus awlevent.Bus) *AuthStatus {
@@ -86,14 +95,15 @@ func NewAuthStatus(p2pService P2p, conf *config.Config, eventbus awlevent.Bus) *
 	}
 
 	auth := &AuthStatus{
-		ingoingAuths:  make(map[peer.ID]ingoingAuth),
-		outgoingAuths: make(map[peer.ID]protocol.AuthPeer),
-		logger:        log.Logger("awl/service/status"),
-		p2p:           p2pService,
-		conf:          conf,
-		authsEmitter:  emitter,
-		inviteEmitter: inviteEmitter,
-		now:           time.Now,
+		ingoingAuths:    make(map[peer.ID]ingoingAuth),
+		outgoingAuths:   make(map[peer.ID]protocol.AuthPeer),
+		statusExchanges: make(map[peer.ID]StatusExchange),
+		logger:          log.Logger("awl/service/status"),
+		p2p:             p2pService,
+		conf:            conf,
+		authsEmitter:    emitter,
+		inviteEmitter:   inviteEmitter,
+		now:             time.Now,
 	}
 	auth.restoreOutgoingAuths()
 	p2pService.SubscribeConnectionEvents(auth.onPeerConnected, auth.onPeerDisconnected)
@@ -141,6 +151,7 @@ func (s *AuthStatus) StatusStreamHandler(stream network.Stream) {
 	oppositePeerInfo, err := protocol.ReceiveStatus(stream)
 	if err != nil {
 		countUnreadRequest("status", err)
+		s.recordStatusExchange(remotePeer, knownPeer, "inbound", fmt.Errorf("receiving status info: %w", err))
 		s.logger.Errorf("receiving status info from %s: %v", peerID, err)
 		return
 	}
@@ -150,10 +161,12 @@ func (s *AuthStatus) StatusStreamHandler(stream network.Stream) {
 	myPeerInfo := s.createPeerInfo(knownPeer, s.conf.NodeName(), isBlocked)
 	err = protocol.SendStatus(stream, myPeerInfo)
 	if err != nil {
+		s.recordStatusExchange(remotePeer, knownPeer, "inbound", fmt.Errorf("sending status reply: %w", err))
 		s.logger.Errorf("sending status info to %s as an answer: %v", peerID, err)
+	} else {
+		s.recordStatusExchange(remotePeer, knownPeer, "inbound", nil)
 	}
 
-	s.logger.Infof("successfully exchanged status info (inbound) with %s (%s)", knownPeer.DisplayName(), peerID)
 	if isBlocked {
 		return
 	}
@@ -168,11 +181,13 @@ func (s *AuthStatus) ExchangeNewStatusInfo(ctx context.Context, remotePeerID pee
 
 	err := s.p2p.ConnectPeer(ctx, remotePeerID)
 	if err != nil {
+		s.recordStatusExchange(remotePeerID, knownPeer, "outbound", fmt.Errorf("connecting: %w", err))
 		return err
 	}
 
 	stream, err := s.p2p.NewStream(ctx, remotePeerID, protocol.GetStatusMethod)
 	if err != nil {
+		s.recordStatusExchange(remotePeerID, knownPeer, "outbound", fmt.Errorf("opening status stream: %w", err))
 		return err
 	}
 	defer func() {
@@ -184,12 +199,9 @@ func (s *AuthStatus) ExchangeNewStatusInfo(ctx context.Context, remotePeerID pee
 	// while we were connecting, and the knownPeer we were handed is older still.
 	// Its settings may have changed as well, so what we announce is read now.
 	_, isBlocked := s.conf.GetBlockedPeer(remotePeerID.String())
-	currentPeer, known := s.conf.GetPeer(remotePeerID.String())
+	knownPeer, known := s.conf.GetPeer(remotePeerID.String())
 	if !known && !isBlocked {
 		return ErrUnknownPeer
-	}
-	if known {
-		knownPeer = currentPeer
 	}
 
 	metrics.PeersStatusRequestsSentTotal.Inc()
@@ -198,16 +210,20 @@ func (s *AuthStatus) ExchangeNewStatusInfo(ctx context.Context, remotePeerID pee
 	timeStarted := time.Now()
 	err = protocol.SendStatus(stream, myPeerInfo)
 	if err != nil {
-		return fmt.Errorf("sending status info: %v", err)
+		err = fmt.Errorf("sending status info: %w", err)
+		s.recordStatusExchange(remotePeerID, knownPeer, "outbound", err)
+		return err
 	}
 
 	oppositePeerInfo, err := protocol.ReceiveStatus(stream)
 	if err != nil {
-		return fmt.Errorf("receiving status info: %v", err)
+		err = fmt.Errorf("receiving status info: %w", err)
+		s.recordStatusExchange(remotePeerID, knownPeer, "outbound", err)
+		return err
 	}
 	s.p2p.RecordPeerLatency(remotePeerID, time.Since(timeStarted))
 
-	s.logger.Infof("successfully exchanged status info (outbound) with %s (%s)", knownPeer.DisplayName(), remotePeerID.String())
+	s.recordStatusExchange(remotePeerID, knownPeer, "outbound", nil)
 	if isBlocked {
 		return nil
 	}
@@ -215,6 +231,41 @@ func (s *AuthStatus) ExchangeNewStatusInfo(ctx context.Context, remotePeerID pee
 	s.processPeerStatusInfo(remotePeerID, oppositePeerInfo)
 
 	return nil
+}
+
+func (s *AuthStatus) LastStatusExchange(id peer.ID) StatusExchange {
+	s.authsLock.RLock()
+	defer s.authsLock.RUnlock()
+	return s.statusExchanges[id]
+}
+
+func (s *AuthStatus) recordStatusExchange(id peer.ID, knownPeer config.KnownPeer, direction string, err error) {
+	var result StatusExchange
+	if err != nil {
+		result.LastError = direction + ": " + err.Error()
+	}
+
+	// Inbound and outbound exchanges can finish together. Only one
+	// of them should see the first success.
+	s.authsLock.Lock()
+	previous := s.statusExchanges[id]
+	if err == nil {
+		result.LastSuccessAt = s.now()
+	} else {
+		result.LastSuccessAt = previous.LastSuccessAt
+		result.LastErrorAt = s.now()
+	}
+	s.statusExchanges[id] = result
+	s.authsLock.Unlock()
+
+	if err != nil {
+		return
+	}
+	logf := s.logger.Debugf
+	if previous.LastSuccessAt.IsZero() {
+		logf = s.logger.Infof
+	}
+	logf("successfully exchanged status info (%s) with %s (%s)", direction, knownPeer.DisplayName(), id)
 }
 
 func (s *AuthStatus) BlockPeer(peerID peer.ID, name string) {

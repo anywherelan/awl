@@ -106,6 +106,18 @@ type (
 		PeerstoreAddrs []string `json:",omitempty"`
 		// Reconnect is set for a peer we fail to reach.
 		Reconnect *KnownPeerReconnectInfo `json:",omitempty"`
+		// ConnectionHistory is only included in debug/p2p_info, oldest first.
+		ConnectionHistory []p2p.ConnectionEvent `json:",omitempty"`
+		// OmittedConnectionEvents counts events between the first and last eight.
+		OmittedConnectionEvents int `json:",omitempty"`
+		// LastHolePunch is the latest direct dial or hole punch result in debug/p2p_info.
+		LastHolePunch *p2p.HolePunchInfo `json:",omitempty"`
+		// LastStatusExchangeSuccessAt is the time of the last successful exchange in either direction, only in debug/p2p_info.
+		LastStatusExchangeSuccessAt *time.Time `json:",omitempty"`
+		// LastStatusExchangeError is the latest failure since the last success, only in debug/p2p_info.
+		LastStatusExchangeError string `json:",omitempty"`
+		// LastStatusExchangeErrorAt is when that failed exchange finished, only in debug/p2p_info.
+		LastStatusExchangeErrorAt *time.Time `json:",omitempty"`
 	}
 
 	KnownPeerReconnectInfo struct {
@@ -251,13 +263,27 @@ type (
 	}
 
 	GeneralDebugInfo struct {
-		Version string
-		Uptime  string
+		Version    string
+		Uptime     string
+		CapturedAt time.Time `json:",omitzero"`
+		OS         string    `json:",omitempty"`
+		Arch       string    `json:",omitempty"`
+		GoVersion  string    `json:",omitempty"`
+		AppType    string    `json:",omitempty"`
+		// Revision identifies the source revision recorded by Go at build time.
+		Revision string `json:",omitempty"`
+		// Modified reports whether the working tree had local changes at build time.
+		Modified *bool `json:",omitempty"`
 	}
 	DhtDebugInfo struct {
-		RoutingTableSize    int
-		RoutingTable        []kbucket.PeerInfo
-		Reachability        string `enums:"Unknown,Public,Private"`
+		RoutingTableSize int
+		RoutingTable     []kbucket.PeerInfo
+		Reachability     string `enums:"Unknown,Public,Private"`
+		// RequestedListenAddresses are the addresses passed to libp2p at startup.
+		RequestedListenAddresses []string `json:",omitzero"`
+		// BoundListenAddresses are the addresses libp2p currently listens on.
+		BoundListenAddresses []string `json:",omitzero"`
+		// ListenAddress lists the addresses announced to other peers.
 		ListenAddress       []string
 		PeersWithAddrsCount int
 		ReachableAddrs      []string

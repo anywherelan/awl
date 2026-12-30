@@ -46,13 +46,19 @@ type ConnectionInfo struct {
 }
 
 type BootstrapPeerDebugInfo struct {
-	Error       string   `json:",omitempty"`
+	Error string `json:",omitempty"`
+	// Connections lists the addresses seen when a background round last checked this peer.
+	// They may have changed since then.
 	Connections []string `json:",omitempty"`
 	Ping        Duration `json:",omitempty" swaggertype:"string"`
 	// PeerstoreAddrs are the addresses a dial to the peer goes through
 	PeerstoreAddrs []string `json:",omitempty"`
 	// Reconnect is set while the peer cannot be reached
 	Reconnect *ReconnectDebugInfo `json:",omitempty"`
+	// ConnectionHistory is only included in debug/p2p_info, oldest first.
+	ConnectionHistory []ConnectionEvent `json:",omitempty"`
+	// OmittedConnectionEvents counts events between the first and last eight.
+	OmittedConnectionEvents int `json:",omitempty"`
 }
 
 // ReconnectDebugInfo is what MaintainBackgroundConnections remembers about a
@@ -161,6 +167,12 @@ func (p *P2p) PeersWithAddrsCount() int {
 	return len(p.host.Peerstore().PeersWithAddrs())
 }
 
+// ListenAddresses returns the addresses passed to libp2p at startup and
+// those it currently listens on. A requested port of zero lets the OS pick it.
+func (p *P2p) ListenAddresses() (requested, bound []multiaddr.Multiaddr) {
+	return slices.Clone(p.config.ListenAddrs), p.host.Network().ListenAddresses()
+}
+
 func (p *P2p) AnnouncedAs() []multiaddr.Multiaddr {
 	return p.host.Addrs()
 }
@@ -260,15 +272,19 @@ func (p *P2p) BootstrapPeersStats() (int, int) {
 }
 
 func (p *P2p) BootstrapPeersStatsDetailed() map[string]BootstrapPeerDebugInfo {
-	m := p.bootstrapsInfo.Load()
-	if m == nil {
-		return nil
+	var last map[string]BootstrapPeerDebugInfo
+	if m := p.bootstrapsInfo.Load(); m != nil {
+		last = *m
 	}
 
-	infos := make(map[string]BootstrapPeerDebugInfo, len(*m))
+	infos := make(map[string]BootstrapPeerDebugInfo, len(last))
 	for _, peerAddr := range p.bootstrapPeers {
-		info, ok := (*m)[peerAddr.ID.String()]
-		if !ok {
+		info, ok := last[peerAddr.ID.String()]
+		diagnostics := p.PeerDiagnostics(peerAddr.ID)
+		info.ConnectionHistory = diagnostics.History
+		info.OmittedConnectionEvents = diagnostics.Omitted
+		// Bootstrap can finish a dial before the first round publishes its stats.
+		if !ok && len(info.ConnectionHistory) == 0 {
 			continue
 		}
 		info.PeerstoreAddrs = p.PeerstoreAddrs(peerAddr.ID)
@@ -276,6 +292,9 @@ func (p *P2p) BootstrapPeersStatsDetailed() map[string]BootstrapPeerDebugInfo {
 		infos[peerAddr.ID.String()] = info
 	}
 
+	if last == nil && len(infos) == 0 {
+		return nil
+	}
 	return infos
 }
 

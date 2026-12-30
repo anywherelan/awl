@@ -168,8 +168,8 @@ definitions:
       dhtMode:
         description: DHTMode defaults to client on Android and auto on other platforms.
         enum:
-          - auto
-          - client
+        - auto
+        - client
         type: string
       identity:
         type: string
@@ -228,9 +228,9 @@ definitions:
         description: Mode is off, include (only the selected apps), or exclude (all
           other apps).
         enum:
-          - "off"
-          - include
-          - exclude
+        - "off"
+        - include
+        - exclude
         type: string
     type: object
   config.UpdateConfig:
@@ -262,7 +262,7 @@ definitions:
         type: integer
       splitTunneling:
         allOf:
-          - $ref: '#/definitions/config.SplitTunnelingConfig'
+        - $ref: '#/definitions/config.SplitTunnelingConfig'
         description: SplitTunneling selects which Android apps use the VPN interface.
     type: object
   config.VPNGatewayConfig:
@@ -385,7 +385,14 @@ definitions:
         additionalProperties:
           $ref: '#/definitions/p2p.BootstrapPeerDebugInfo'
         type: object
+      boundListenAddresses:
+        description: BoundListenAddresses are the addresses libp2p currently listens
+          on.
+        items:
+          type: string
+        type: array
       listenAddress:
+        description: ListenAddress lists the addresses announced to other peers.
         items:
           type: string
         type: array
@@ -398,6 +405,12 @@ definitions:
         - Private
         type: string
       reachableAddrs:
+        items:
+          type: string
+        type: array
+      requestedListenAddresses:
+        description: RequestedListenAddresses are the addresses passed to libp2p at
+          startup.
         items:
           type: string
         type: array
@@ -467,6 +480,24 @@ definitions:
     type: object
   entity.GeneralDebugInfo:
     properties:
+      appType:
+        type: string
+      arch:
+        type: string
+      capturedAt:
+        type: string
+      goVersion:
+        type: string
+      modified:
+        description: Modified reports whether the working tree had local changes at
+          build time.
+        type: boolean
+      os:
+        type: string
+      revision:
+        description: Revision identifies the source revision recorded by Go at build
+          time.
+        type: string
       uptime:
         type: string
       version:
@@ -500,10 +531,10 @@ definitions:
       status:
         description: Status is derived from the fields above for display.
         enum:
-          - active
-          - expired
-          - used_up
-          - revoked
+        - active
+        - expired
+        - used_up
+        - revoked
         type: string
       usedCount:
         type: integer
@@ -535,6 +566,12 @@ definitions:
         type: boolean
       connected:
         type: boolean
+      connectionHistory:
+        description: ConnectionHistory is only included in debug/p2p_info, oldest
+          first.
+        items:
+          $ref: '#/definitions/p2p.ConnectionEvent'
+        type: array
       connections:
         items:
           $ref: '#/definitions/p2p.ConnectionInfo'
@@ -556,7 +593,24 @@ definitions:
         type: string
       ipAddrV6:
         type: string
+      lastHolePunch:
+        allOf:
+        - $ref: '#/definitions/p2p.HolePunchInfo'
+        description: LastHolePunch is the latest direct dial or hole punch result
+          in debug/p2p_info.
       lastSeen:
+        type: string
+      lastStatusExchangeError:
+        description: LastStatusExchangeError is the latest failure since the last
+          success, only in debug/p2p_info.
+        type: string
+      lastStatusExchangeErrorAt:
+        description: LastStatusExchangeErrorAt is when that failed exchange finished,
+          only in debug/p2p_info.
+        type: string
+      lastStatusExchangeSuccessAt:
+        description: LastStatusExchangeSuccessAt is the time of the last successful
+          exchange in either direction, only in debug/p2p_info.
         type: string
       name:
         description: 'Deprecated: use DisplayName instead'
@@ -565,6 +619,10 @@ definitions:
         $ref: '#/definitions/metrics.Stats'
       networkStatsInIECUnits:
         $ref: '#/definitions/entity.StatsInUnits'
+      omittedConnectionEvents:
+        description: OmittedConnectionEvents counts events between the first and last
+          eight.
+        type: integer
       peerID:
         type: string
       peerstoreAddrs:
@@ -578,7 +636,7 @@ definitions:
         type: integer
       reconnect:
         allOf:
-          - $ref: '#/definitions/entity.KnownPeerReconnectInfo'
+        - $ref: '#/definitions/entity.KnownPeerReconnectInfo'
         description: Reconnect is set for a peer we fail to reach.
       remoteVPNGatewayServerEnabled:
         type: boolean
@@ -628,9 +686,9 @@ definitions:
       AwlDNSInactiveReason:
         description: Known reason awl DNS is inactive. Omitted when no reason is reported.
         enum:
-          - disabled
-          - setup_failed
-          - private_dns
+        - disabled
+        - setup_failed
+        - private_dns
         type: string
       awlDNSAddress:
         type: string
@@ -670,7 +728,7 @@ definitions:
       id:
         type: string
     required:
-      - id
+    - id
     type: object
   entity.SOCKS5Info:
     properties:
@@ -852,12 +910,25 @@ definitions:
     type: object
   p2p.BootstrapPeerDebugInfo:
     properties:
+      connectionHistory:
+        description: ConnectionHistory is only included in debug/p2p_info, oldest
+          first.
+        items:
+          $ref: '#/definitions/p2p.ConnectionEvent'
+        type: array
       connections:
+        description: |-
+          Connections lists the addresses seen when a background round last checked this peer.
+          They may have changed since then.
         items:
           type: string
         type: array
       error:
         type: string
+      omittedConnectionEvents:
+        description: OmittedConnectionEvents counts events between the first and last
+          eight.
+        type: integer
       peerstoreAddrs:
         description: PeerstoreAddrs are the addresses a dial to the peer goes through
         items:
@@ -867,8 +938,60 @@ definitions:
         type: string
       reconnect:
         allOf:
-          - $ref: '#/definitions/p2p.ReconnectDebugInfo'
+        - $ref: '#/definitions/p2p.ReconnectDebugInfo'
         description: Reconnect is set while the peer cannot be reached
+    type: object
+  p2p.ConnectionEvent:
+    properties:
+      at:
+        type: string
+      backoffUntil:
+        description: BackoffUntil applies to ordinary rounds. An eager or forced retry
+          can run earlier.
+        type: string
+      connectBudget:
+        description: ConnectBudget is the time left until the deadline when Connect
+          started.
+        type: string
+      connectDuration:
+        type: string
+      contextError:
+        type: string
+      direction:
+        enum:
+        - inbound
+        - outbound
+        type: string
+      error:
+        type: string
+      event:
+        enum:
+        - attempt
+        - connected
+        - disconnected
+        - path_changed
+        type: string
+      findPeerDuration:
+        description: A missing duration means the stage was skipped.
+        type: string
+      multiaddr:
+        type: string
+      result:
+        enum:
+        - success
+        - find_peer_failed
+        - connect_failed
+        - peer_connected
+        type: string
+      trigger:
+        enum:
+        - start
+        - periodic
+        - bootstrap_returned
+        - notified
+        - redial
+        - on_demand
+        type: string
     type: object
   p2p.ConnectionInfo:
     properties:
@@ -888,6 +1011,23 @@ definitions:
         type: boolean
       transient:
         type: boolean
+    type: object
+  p2p.HolePunchInfo:
+    properties:
+      at:
+        type: string
+      duration:
+        type: string
+      error:
+        type: string
+      result:
+        enum:
+        - direct_dial_success
+        - direct_dial_failed
+        - protocol_error
+        - success
+        - failed
+        type: string
     type: object
   p2p.ReconnectDebugInfo:
     properties:
@@ -1086,20 +1226,20 @@ paths:
             $ref: '#/definitions/api.Error'
       summary: Invite new peer
       tags:
-        - Peers
+      - Peers
   /peers/invites/create:
     post:
       consumes:
-        - application/json
+      - application/json
       parameters:
-        - description: Params
-          in: body
-          name: body
-          required: true
-          schema:
-            $ref: '#/definitions/entity.CreateInviteRequest'
+      - description: Params
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/entity.CreateInviteRequest'
       produces:
-        - application/json
+      - application/json
       responses:
         "200":
           description: OK
@@ -1115,13 +1255,13 @@ paths:
             $ref: '#/definitions/api.Error'
       summary: Create an invite link
       tags:
-        - Peers
+      - Peers
   /peers/invites/list:
     get:
       consumes:
-        - application/json
+      - application/json
       produces:
-        - application/json
+      - application/json
       responses:
         "200":
           description: OK
@@ -1131,21 +1271,21 @@ paths:
             type: array
       summary: Get invite links
       tags:
-        - Peers
+      - Peers
   /peers/invites/revoke:
     post:
       consumes:
-        - application/json
+      - application/json
       description: Stops new connections through the link; peers already added stay.
       parameters:
-        - description: Params
-          in: body
-          name: body
-          required: true
-          schema:
-            $ref: '#/definitions/entity.RevokeInviteRequest'
+      - description: Params
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/entity.RevokeInviteRequest'
       produces:
-        - application/json
+      - application/json
       responses:
         "200":
           description: OK
@@ -1190,20 +1330,20 @@ paths:
             $ref: '#/definitions/api.Error'
       summary: Remove known peer
       tags:
-        - Peers
+      - Peers
   /peers/unblock:
     post:
       consumes:
-        - application/json
+      - application/json
       parameters:
-        - description: Params
-          in: body
-          name: body
-          required: true
-          schema:
-            $ref: '#/definitions/entity.PeerIDRequest'
+      - description: Params
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/entity.PeerIDRequest'
       produces:
-        - application/json
+      - application/json
       responses:
         "200":
           description: OK
