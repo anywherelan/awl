@@ -26,27 +26,25 @@ import (
 
 const appType = config.AppTypeAwlTray
 
-var (
-	app    *awl.Application
-	logger = log.Logger("awl/tray")
-)
-
-func getConfig() (*config.Config, error) {
-	if app != nil {
-		return app.Conf, nil
-	}
-	return config.LoadConfigReadOnly(appType)
-}
+var logger = log.Logger("awl/tray")
 
 func main() {
 	cli.New(appType).Run()
 
 	initOSSpecificHacks()
 
-	systray.Run(onReady, onExit)
+	t := &Tray{}
+	systray.Run(t.onReady, t.onExit)
 }
 
-func onReady() {
+func (t *Tray) getConfig() (*config.Config, error) {
+	if t.app != nil {
+		return t.app.Conf, nil
+	}
+	return config.LoadConfigReadOnly(appType)
+}
+
+func (t *Tray) onReady() {
 	quitCh := make(chan os.Signal, 1)
 	signal.Notify(quitCh, os.Interrupt, syscall.SIGTERM, syscall.SIGQUIT)
 	go func() {
@@ -58,12 +56,12 @@ func onReady() {
 		logger.Fatalf("duplicate exit signal %s: terminating", sig)
 	}()
 
-	initTray()
+	t.initTray()
 
-	err := InitServer()
+	err := t.InitServer()
 	handleErrorWithDialog(err)
 
-	conf, err := getConfig()
+	conf, err := t.getConfig()
 	if err != nil {
 		logger.Errorf("init awl tray: load config %v", err)
 		return
@@ -81,38 +79,38 @@ func onReady() {
 			}
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
-			checkForUpdatesWithDesktopNotification()
+			t.checkForUpdatesWithDesktopNotification()
 			for range ticker.C {
-				checkForUpdatesWithDesktopNotification()
+				t.checkForUpdatesWithDesktopNotification()
 			}
 		}()
 	}
 }
 
-func onExit() {
+func (t *Tray) onExit() {
 	// Close can hang, for example on the iptables lock. Don't keep the app
 	// running forever because of it.
 	timer := time.AfterFunc(15*time.Second, func() {
 		logger.Fatal("exit timeout reached: terminating")
 	})
-	StopServer()
+	t.StopServer()
 	timer.Stop()
 	_ = embeds.RemoveIconIfNeeded()
 }
 
-func InitServer() (err error) {
+func (t *Tray) InitServer() (err error) {
 	defer func() {
 		recovered := recover()
 		if recovered != nil {
 			err = fmt.Errorf("recovered panic from starting app: %v", recovered)
 		}
-		if err != nil && app != nil {
-			app.Close()
-			app = nil
+		if err != nil && t.app != nil {
+			t.app.Close()
+			t.app = nil
 		}
 	}()
-	app = awl.New()
-	app.SetupLoggerAndConfig(appType)
+	t.app = awl.New()
+	t.app.SetupLoggerAndConfig(appType)
 
 	err = func() error {
 		release, err := embeds.PrepareWintun()
@@ -120,54 +118,54 @@ func InitServer() (err error) {
 			return err
 		}
 		defer release()
-		return app.Init(context.Background(), nil)
+		return t.app.Init(context.Background(), nil)
 	}()
 	if err != nil {
 		return fmt.Errorf("failed to start server: %w", err)
 	}
-	app.Api.SetupFrontend(awl.FrontendStatic())
+	t.app.Api.SetupFrontend(awl.FrontendStatic())
 
 	// Peers counter updater
-	app.P2p.SubscribeConnectionEvents(
+	t.app.P2p.SubscribeConnectionEvents(
 		func(_ network.Network, conn network.Conn) {
 			peerID := conn.RemotePeer().String()
-			refreshPeersCounterOnPeersConnectionChanged(&peerID)
+			t.refreshPeersCounterOnPeersConnectionChanged(&peerID)
 
-			if _, known := app.Conf.GetPeer(peerID); known {
-				proxyRouting.refresh()
-				gatewayRouting.refresh()
+			if _, known := t.app.Conf.GetPeer(peerID); known {
+				t.proxyRouting.refresh()
+				t.gatewayRouting.refresh()
 			}
 		},
 		func(_ network.Network, conn network.Conn) {
 			peerID := conn.RemotePeer().String()
-			refreshPeersCounterOnPeersConnectionChanged(&peerID)
+			t.refreshPeersCounterOnPeersConnectionChanged(&peerID)
 
-			if _, known := app.Conf.GetPeer(peerID); known {
-				proxyRouting.refresh()
-				gatewayRouting.refresh()
+			if _, known := t.app.Conf.GetPeer(peerID); known {
+				t.proxyRouting.refresh()
+				t.gatewayRouting.refresh()
 			}
 		},
 	)
 
-	subscribeToNotifications(app)
-	refreshMenusOnStartedServer()
-	refreshPeersCounterOnPeersConnectionChanged(nil)
+	subscribeToNotifications(t.app)
+	t.refreshMenusOnStartedServer()
+	t.refreshPeersCounterOnPeersConnectionChanged(nil)
 
 	return nil
 }
 
-func StopServer() {
+func (t *Tray) StopServer() {
 	defer func() {
 		recovered := recover()
 		if recovered != nil {
 			logger.Errorf("recovered panic from closing app: %v", recovered)
 		}
 	}()
-	defer refreshMenusOnStoppedServer()
-	if app != nil {
-		app.Close()
+	defer t.refreshMenusOnStoppedServer()
+	if t.app != nil {
+		t.app.Close()
 	}
-	app = nil
+	t.app = nil
 }
 
 func subscribeToNotifications(app *awl.Application) {

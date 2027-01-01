@@ -16,13 +16,17 @@ import (
 	"github.com/gen2brain/beeep"
 	"github.com/libp2p/go-libp2p/core/peer"
 
+	"github.com/anywherelan/awl"
 	"github.com/anywherelan/awl/config"
 	"github.com/anywherelan/awl/embeds"
 	"github.com/anywherelan/awl/service"
 	"github.com/anywherelan/awl/update"
 )
 
-var (
+// Tray owns the server and menu state for the lifetime of the tray icon.
+type Tray struct {
+	app *awl.Application
+
 	statusMenu      *systray.MenuItem
 	peersCountMenu  *systray.MenuItem
 	openBrowserMenu *systray.MenuItem
@@ -35,7 +39,11 @@ var (
 
 	proxyRouting   *routingMenu
 	gatewayRouting *routingMenu // .root is nil when service.VPNGatewayClientSupported() != nil
-)
+
+	peersSubmenus        []*systray.MenuItem
+	previousOnlinePeers  []string
+	previousOfflinePeers []string
+}
 
 const updateMenuLabel = "Check for updates"
 
@@ -62,21 +70,21 @@ func getIcon() []byte {
 	}
 }
 
-func initTray() {
+func (t *Tray) initTray() {
 	systray.SetIcon(getIcon())
 	systray.SetTitle("Anywherelan")
 	systray.SetTooltip("Anywherelan")
 
-	statusMenu = systray.AddMenuItem("", "")
-	statusMenu.Disable()
+	t.statusMenu = systray.AddMenuItem("", "")
+	t.statusMenu.Disable()
 
-	peersCountMenu = systray.AddMenuItem("", "")
-	peersCountMenu.Disable()
+	t.peersCountMenu = systray.AddMenuItem("", "")
+	t.peersCountMenu.Disable()
 
-	openBrowserMenu = systray.AddMenuItem("Open Web UI", "")
+	t.openBrowserMenu = systray.AddMenuItem("Open Web UI", "")
 	go func() {
-		for range openBrowserMenu.ClickedCh {
-			if a := app; app != nil {
+		for range t.openBrowserMenu.ClickedCh {
+			if a := t.app; t.app != nil {
 				err := openWebGUI(a)
 				if err != nil {
 					logger.Errorf("failed to open web ui: %v", err)
@@ -86,62 +94,62 @@ func initTray() {
 	}()
 	systray.AddSeparator()
 
-	peersMenu = systray.AddMenuItem("Peers", "")
+	t.peersMenu = systray.AddMenuItem("Peers", "")
 	go func() {
 		// On windows systray does not trigger clicked event on menus with submenus
-		for range peersMenu.ClickedCh {
-			refreshPeersSubmenus()
+		for range t.peersMenu.ClickedCh {
+			t.refreshPeersSubmenus()
 		}
 	}()
 	go func() {
 		// Workaround for windows only
 		for range systray.TrayOpenedCh {
-			if app == nil {
+			if t.app == nil {
 				continue
 			}
-			refreshPeersSubmenus()
-			proxyRouting.refresh()
-			gatewayRouting.refresh()
+			t.refreshPeersSubmenus()
+			t.proxyRouting.refresh()
+			t.gatewayRouting.refresh()
 		}
 	}()
 
-	proxyMenu = systray.AddMenuItem("Proxy", "")
-	proxyRouting = newRoutingMenu(proxyMenu, routingMenuConfig{
+	t.proxyMenu = systray.AddMenuItem("Proxy", "")
+	t.proxyRouting = t.newRoutingMenu(t.proxyMenu, routingMenuConfig{
 		noneLabel:        "None (no proxy)",
 		emptyLabel:       `No proxies available — set "Allow as exit node" on a remote device`,
-		listPeers:        listProxyPeers,
-		currentSelection: currentProxySelection,
+		listPeers:        t.listProxyPeers,
+		currentSelection: t.currentProxySelection,
 		selectPeer: func(peerID string) error {
-			app.SOCKS5.SetProxyPeerID(peerID)
+			t.app.SOCKS5.SetProxyPeerID(peerID)
 			return nil
 		},
 		disable: func() {
-			app.SOCKS5.SetProxyPeerID("")
+			t.app.SOCKS5.SetProxyPeerID("")
 		},
 	})
 	go func() {
 		// On windows systray does not trigger clicked event on menus with submenus
-		for range proxyMenu.ClickedCh {
-			proxyRouting.refresh()
+		for range t.proxyMenu.ClickedCh {
+			t.proxyRouting.refresh()
 		}
 	}()
 
 	if service.VPNGatewayClientSupported() == nil {
-		gatewayMenu = systray.AddMenuItem("VPN Gateway", "")
+		t.gatewayMenu = systray.AddMenuItem("VPN Gateway", "")
 		cfg := routingMenuConfig{
 			noneLabel:        "None (disabled)",
 			emptyLabel:       `No VPN gateways available — set "Allow as exit node" on a remote device`,
-			listPeers:        listGatewayPeers,
-			currentSelection: currentGatewaySelection,
+			listPeers:        t.listGatewayPeers,
+			currentSelection: t.currentGatewaySelection,
 			selectPeer: func(peerIDStr string) error {
 				gatewayPeerID, err := peer.Decode(peerIDStr)
 				if err != nil {
 					return err
 				}
-				return app.VPNGateway.EnableClient(gatewayPeerID)
+				return t.app.VPNGateway.EnableClient(gatewayPeerID)
 			},
 			disable: func() {
-				app.VPNGateway.DisableClient()
+				t.app.VPNGateway.DisableClient()
 			},
 		}
 		// Only expose the "Serve as VPN gateway" toggle on platforms where
@@ -150,54 +158,54 @@ func initTray() {
 		if service.VPNGatewayServerSupported() == nil {
 			cfg.serveLabel = "Serve as VPN gateway"
 			cfg.serveCurrent = func() bool {
-				app.Conf.RLock()
-				defer app.Conf.RUnlock()
-				return app.Conf.VPNGateway.ServerEnabled
+				t.app.Conf.RLock()
+				defer t.app.Conf.RUnlock()
+				return t.app.Conf.VPNGateway.ServerEnabled
 			}
 			cfg.serveSet = func(b bool) error {
-				return app.VPNGateway.SetServerEnabled(b)
+				return t.app.VPNGateway.SetServerEnabled(b)
 			}
 		}
-		gatewayRouting = newRoutingMenu(gatewayMenu, cfg)
+		t.gatewayRouting = t.newRoutingMenu(t.gatewayMenu, cfg)
 
 		go func() {
 			// On windows systray does not trigger clicked event on menus with submenus
-			for range gatewayMenu.ClickedCh {
-				gatewayRouting.refresh()
+			for range t.gatewayMenu.ClickedCh {
+				t.gatewayRouting.refresh()
 			}
 		}()
 	} else {
 		// Routing menu code expects a non-nil receiver; give it a no-op stub
 		// so refresh()/Enable() calls at runtime are safe and cheap.
-		gatewayRouting = newRoutingMenu(nil, routingMenuConfig{})
+		t.gatewayRouting = t.newRoutingMenu(nil, routingMenuConfig{})
 	}
 
-	startStopMenu = systray.AddMenuItem("", "")
+	t.startStopMenu = systray.AddMenuItem("", "")
 	go func() {
-		for range startStopMenu.ClickedCh {
-			if app != nil {
-				StopServer()
+		for range t.startStopMenu.ClickedCh {
+			if t.app != nil {
+				t.StopServer()
 			} else {
-				err := InitServer()
+				err := t.InitServer()
 				handleErrorWithDialog(err)
 			}
 		}
 	}()
 
-	restartMenu = systray.AddMenuItem("Restart server", "")
+	t.restartMenu = systray.AddMenuItem("Restart server", "")
 	go func() {
-		for range restartMenu.ClickedCh {
-			StopServer()
-			err := InitServer()
+		for range t.restartMenu.ClickedCh {
+			t.StopServer()
+			err := t.InitServer()
 			handleErrorWithDialog(err)
 		}
 	}()
 
 	systray.AddSeparator()
-	updateMenu = systray.AddMenuItem(updateMenuLabel, "Check for new version of awl tray")
+	t.updateMenu = systray.AddMenuItem(updateMenuLabel, "Check for new version of awl tray")
 	go func() {
-		for range updateMenu.ClickedCh {
-			err := onClickUpdateMenu()
+		for range t.updateMenu.ClickedCh {
+			err := t.onClickUpdateMenu()
 			handleErrorWithDialog(err)
 		}
 	}()
@@ -206,7 +214,7 @@ func initTray() {
 	editConfigMenu := advancedMenu.AddSubMenuItem("Edit raw config", "Open config file in default editor")
 	go func() {
 		for range editConfigMenu.ClickedCh {
-			onClickEditRawConfig()
+			t.onClickEditRawConfig()
 		}
 	}()
 
@@ -218,43 +226,43 @@ func initTray() {
 		}
 	}()
 
-	refreshMenusOnStoppedServer()
+	t.refreshMenusOnStoppedServer()
 }
 
-func refreshMenusOnStartedServer() {
-	statusMenu.SetTitle("Status: running")
-	setPeersConnectedCounter(0)
-	openBrowserMenu.Enable()
-	peersMenu.Enable()
-	proxyMenu.Enable()
-	if gatewayMenu != nil {
-		gatewayMenu.Enable()
+func (t *Tray) refreshMenusOnStartedServer() {
+	t.statusMenu.SetTitle("Status: running")
+	t.setPeersConnectedCounter(0)
+	t.openBrowserMenu.Enable()
+	t.peersMenu.Enable()
+	t.proxyMenu.Enable()
+	if t.gatewayMenu != nil {
+		t.gatewayMenu.Enable()
 	}
-	startStopMenu.SetTitle("Stop server")
-	restartMenu.Enable()
+	t.startStopMenu.SetTitle("Stop server")
+	t.restartMenu.Enable()
 
-	refreshPeersSubmenus()
-	proxyRouting.refresh()
-	gatewayRouting.refresh()
+	t.refreshPeersSubmenus()
+	t.proxyRouting.refresh()
+	t.gatewayRouting.refresh()
 }
 
-func refreshMenusOnStoppedServer() {
-	statusMenu.SetTitle("Status: stopped")
-	setPeersConnectedCounter(0)
-	openBrowserMenu.Disable()
-	peersMenu.Disable()
-	proxyMenu.Disable()
-	if gatewayMenu != nil {
-		gatewayMenu.Disable()
+func (t *Tray) refreshMenusOnStoppedServer() {
+	t.statusMenu.SetTitle("Status: stopped")
+	t.setPeersConnectedCounter(0)
+	t.openBrowserMenu.Disable()
+	t.peersMenu.Disable()
+	t.proxyMenu.Disable()
+	if t.gatewayMenu != nil {
+		t.gatewayMenu.Disable()
 	}
-	startStopMenu.SetTitle("Start server")
-	restartMenu.Disable()
+	t.startStopMenu.SetTitle("Start server")
+	t.restartMenu.Disable()
 }
 
 // listProxyPeers / currentProxySelection adapt the SOCKS5 service to the
 // shape expected by routingMenu.
-func listProxyPeers() []routingPeer {
-	proxies := app.SOCKS5.ListAvailableProxies()
+func (t *Tray) listProxyPeers() []routingPeer {
+	proxies := t.app.SOCKS5.ListAvailableProxies()
 	out := make([]routingPeer, len(proxies))
 	for i, p := range proxies {
 		out[i] = routingPeer{PeerID: p.PeerID, PeerName: p.PeerName, Connected: p.Connected}
@@ -262,17 +270,17 @@ func listProxyPeers() []routingPeer {
 	return out
 }
 
-func currentProxySelection() (string, bool) {
-	app.Conf.RLock()
-	id := app.Conf.SOCKS5.UsingPeerID
-	app.Conf.RUnlock()
+func (t *Tray) currentProxySelection() (string, bool) {
+	t.app.Conf.RLock()
+	id := t.app.Conf.SOCKS5.UsingPeerID
+	t.app.Conf.RUnlock()
 	return id, id != ""
 }
 
 // listGatewayPeers / currentGatewaySelection adapt the VPN gateway state to
 // the shape expected by routingMenu.
-func listGatewayPeers() []routingPeer {
-	gateways := app.VPNGateway.ListAvailableVPNGateways()
+func (t *Tray) listGatewayPeers() []routingPeer {
+	gateways := t.app.VPNGateway.ListAvailableVPNGateways()
 	out := make([]routingPeer, len(gateways))
 	for i, g := range gateways {
 		out[i] = routingPeer{PeerID: g.PeerID, PeerName: g.PeerName, Connected: g.Connected}
@@ -280,50 +288,46 @@ func listGatewayPeers() []routingPeer {
 	return out
 }
 
-func currentGatewaySelection() (string, bool) {
-	app.Conf.RLock()
-	defer app.Conf.RUnlock()
-	return app.Conf.VPNGateway.GatewayPeerID, app.Conf.VPNGateway.ClientEnabled
+func (t *Tray) currentGatewaySelection() (string, bool) {
+	t.app.Conf.RLock()
+	defer t.app.Conf.RUnlock()
+	return t.app.Conf.VPNGateway.GatewayPeerID, t.app.Conf.VPNGateway.ClientEnabled
 }
 
-func setPeersConnectedCounter(peers int) {
-	peersCountMenu.SetTitle(fmt.Sprintf("Peers connected: %d", peers))
+func (t *Tray) setPeersConnectedCounter(peers int) {
+	t.peersCountMenu.SetTitle(fmt.Sprintf("Peers connected: %d", peers))
 }
 
-func refreshPeersCounterOnPeersConnectionChanged(peerID *string) {
+func (t *Tray) refreshPeersCounterOnPeersConnectionChanged(peerID *string) {
 	if peerID == nil {
-		setPeersConnectedCounter(0)
+		t.setPeersConnectedCounter(0)
 		return
 	}
-	if _, known := app.Conf.GetPeer(*peerID); !known {
+	if _, known := t.app.Conf.GetPeer(*peerID); !known {
 		return
 	}
 
-	app.Conf.RLock()
-	defer app.Conf.RUnlock()
+	t.app.Conf.RLock()
+	defer t.app.Conf.RUnlock()
 
 	connected := 0
-	for _, knownPeer := range app.Conf.KnownPeers {
-		online := app.P2p.IsConnected(knownPeer.PeerId())
+	for _, knownPeer := range t.app.Conf.KnownPeers {
+		online := t.app.P2p.IsConnected(knownPeer.PeerId())
 		if online {
 			connected++
 		}
 	}
 
-	setPeersConnectedCounter(connected)
+	t.setPeersConnectedCounter(connected)
 }
 
-var peersSubmenus []*systray.MenuItem
-var previousOnlinePeers []string
-var previousOfflinePeers []string
-
 // TODO: submenus on linux doesn't work reliably
-func refreshPeersSubmenus() {
-	app.Conf.RLock()
+func (t *Tray) refreshPeersSubmenus() {
+	t.app.Conf.RLock()
 	onlinePeers := make([]string, 0)
 	offlinePeers := make([]string, 0)
-	for _, knownPeer := range app.Conf.KnownPeers {
-		online := app.P2p.IsConnected(knownPeer.PeerId())
+	for _, knownPeer := range t.app.Conf.KnownPeers {
+		online := t.app.P2p.IsConnected(knownPeer.PeerId())
 		peerName := knownPeer.DisplayName()
 		if peerName == "" {
 			peerName = knownPeer.PeerID
@@ -334,53 +338,53 @@ func refreshPeersSubmenus() {
 			offlinePeers = append(offlinePeers, peerName)
 		}
 	}
-	app.Conf.RUnlock()
+	t.app.Conf.RUnlock()
 	sort.Strings(onlinePeers)
 	sort.Strings(offlinePeers)
 
-	if slices.Equal(previousOnlinePeers, onlinePeers) && slices.Equal(previousOfflinePeers, offlinePeers) {
+	if slices.Equal(t.previousOnlinePeers, onlinePeers) && slices.Equal(t.previousOfflinePeers, offlinePeers) {
 		return
 	}
 
-	previousOnlinePeers = onlinePeers
-	previousOfflinePeers = offlinePeers
+	t.previousOnlinePeers = onlinePeers
+	t.previousOfflinePeers = offlinePeers
 
-	for _, submenu := range peersSubmenus {
+	for _, submenu := range t.peersSubmenus {
 		submenu.Remove()
 	}
-	peersSubmenus = nil
+	t.peersSubmenus = nil
 
-	onlineSubmenu := peersMenu.AddSubMenuItem("Online peers:", "")
-	peersSubmenus = append(peersSubmenus, onlineSubmenu)
+	onlineSubmenu := t.peersMenu.AddSubMenuItem("Online peers:", "")
+	t.peersSubmenus = append(t.peersSubmenus, onlineSubmenu)
 	for _, peerName := range onlinePeers {
-		submenu := peersMenu.AddSubMenuItem(peerName, "")
+		submenu := t.peersMenu.AddSubMenuItem(peerName, "")
 		submenu.Disable()
-		peersSubmenus = append(peersSubmenus, submenu)
+		t.peersSubmenus = append(t.peersSubmenus, submenu)
 	}
 	// Workaround due to lack of separators in submenus.
 	// https://github.com/getlantern/systray/issues/150
 	// https://github.com/getlantern/systray/issues/170
 	// TODO: in fyne fork separators should work on linux
-	separatorMenu := peersMenu.AddSubMenuItem("_______________", "")
+	separatorMenu := t.peersMenu.AddSubMenuItem("_______________", "")
 	separatorMenu.Disable()
-	peersSubmenus = append(peersSubmenus, separatorMenu)
+	t.peersSubmenus = append(t.peersSubmenus, separatorMenu)
 
-	offlineSubmenu := peersMenu.AddSubMenuItem("Offline peers:", "")
-	peersSubmenus = append(peersSubmenus, offlineSubmenu)
+	offlineSubmenu := t.peersMenu.AddSubMenuItem("Offline peers:", "")
+	t.peersSubmenus = append(t.peersSubmenus, offlineSubmenu)
 	for _, peerName := range offlinePeers {
-		submenu := peersMenu.AddSubMenuItem(peerName, "")
+		submenu := t.peersMenu.AddSubMenuItem(peerName, "")
 		submenu.Disable()
-		peersSubmenus = append(peersSubmenus, submenu)
+		t.peersSubmenus = append(t.peersSubmenus, submenu)
 	}
 }
 
-func onClickEditRawConfig() {
-	if app != nil {
+func (t *Tray) onClickEditRawConfig() {
+	if t.app != nil {
 		ok := showQuestionDialog("Anywherelan", "Server is currently running.\nYou need to stop the server before editing the config,\notherwise your changes will be overwritten.\n\nStop the server now?", "Stop server")
 		if !ok {
 			return
 		}
-		StopServer()
+		t.StopServer()
 	}
 
 	configPath := filepath.Join(config.CalcAppDataDir(), config.AppConfigFilename)
@@ -391,14 +395,14 @@ func onClickEditRawConfig() {
 	}
 }
 
-func onClickUpdateMenu() error {
-	updateMenu.SetTitle("Checking...")
-	updateMenu.Disable()
+func (t *Tray) onClickUpdateMenu() error {
+	t.updateMenu.SetTitle("Checking...")
+	t.updateMenu.Disable()
 	defer func() {
-		updateMenu.SetTitle(updateMenuLabel)
-		updateMenu.Enable()
+		t.updateMenu.SetTitle(updateMenuLabel)
+		t.updateMenu.Enable()
 	}()
-	conf, err := getConfig()
+	conf, err := t.getConfig()
 	if err != nil {
 		return fmt.Errorf("update: read config: %v", err)
 	}
@@ -425,7 +429,7 @@ func onClickUpdateMenu() error {
 	}
 
 	var serverMessage string
-	if app != nil {
+	if t.app != nil {
 		serverMessage = " Server will be stopped!"
 	}
 	dialogMessage := fmt.Sprintf("New version available!\nAvailable version %s: %s.\nCurrent version %s.\n\nDo you want to continue?%s",
@@ -437,12 +441,12 @@ func onClickUpdateMenu() error {
 	if err != nil {
 		return fmt.Errorf("update: updating process: %v", err)
 	}
-	StopServer()
+	t.StopServer()
 	return updResult.DeletePreviousVersionFiles(updaterini.DeleteModRerunExec)
 }
 
-func checkForUpdatesWithDesktopNotification() {
-	conf, err := getConfig()
+func (t *Tray) checkForUpdatesWithDesktopNotification() {
+	conf, err := t.getConfig()
 	if err != nil {
 		logger.Errorf("update auto check: load config: %v", err)
 		return

@@ -72,6 +72,7 @@ type routingMenuConfig struct {
 //	peer B
 //	…
 type routingMenu struct {
+	tray *Tray
 	root *systray.MenuItem
 	cfg  routingMenuConfig
 
@@ -102,12 +103,12 @@ type routingMenu struct {
 	slotPeers []routingPeer // parallel to peerSlots; zero value == slot is hidden
 }
 
-func newRoutingMenu(root *systray.MenuItem, cfg routingMenuConfig) *routingMenu {
-	return &routingMenu{root: root, cfg: cfg}
+func (t *Tray) newRoutingMenu(root *systray.MenuItem, cfg routingMenuConfig) *routingMenu {
+	return &routingMenu{tray: t, root: root, cfg: cfg}
 }
 
 func (m *routingMenu) refresh() {
-	if app == nil || m == nil || m.root == nil {
+	if m == nil || m.root == nil || m.tray.app == nil {
 		return
 	}
 	m.mu.Lock()
@@ -253,15 +254,15 @@ func (m *routingMenu) refreshInfoRows(enabled bool, selectedPeerID string) {
 		return
 	}
 
-	publicIP := app.P2p.PeerPublicIP(pid)
+	publicIP := m.tray.app.P2p.PeerPublicIP(pid)
 	if publicIP == "" {
 		publicIP = "unknown"
 	}
 	m.infoIPSubmenu.SetTitle("Public IP: " + publicIP)
 	m.infoIPSubmenu.Show()
 
-	if app.P2p.IsConnected(pid) {
-		ping := app.P2p.GetPeerLatency(pid)
+	if m.tray.app.P2p.IsConnected(pid) {
+		ping := m.tray.app.P2p.GetPeerLatency(pid)
 		var pingStr string
 		if ping > 0 {
 			pingStr = fmt.Sprintf("%d ms", ping.Milliseconds())
@@ -272,7 +273,7 @@ func (m *routingMenu) refreshInfoRows(enabled bool, selectedPeerID string) {
 		m.infoPingSubmenu.Show()
 
 		via := "no"
-		if !app.P2p.HasDirectConnection(pid) {
+		if !m.tray.app.P2p.HasDirectConnection(pid) {
 			via = "yes"
 		}
 		m.infoRelaySubmenu.SetTitle("Via relay: " + via)
