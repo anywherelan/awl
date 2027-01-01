@@ -284,8 +284,8 @@ github.com/prometheus/procfs v0.23.0 h1:ad+S6FTkzwaMgacKLM5h6bNKExS+DMH0YiUwXItH
 github.com/prometheus/procfs v0.23.0/go.mod h1:3AVXO0FqLafyYFU/V/IQRZlC8Rgqz8Dm/x6pKLK+RIk=
 github.com/pymq/dbus/v5 v5.0.5-0.20261211112248-18d39f9fe829 h1:/AihzLWzhDAG7oDjO+rZ3Z1BSVXm3DsggjujroROx8k=
 github.com/pymq/dbus/v5 v5.0.5-0.20261211112248-18d39f9fe829/go.mod h1:3AAv2+hPq5rdnr5txxxRwiGjPXamgoIHgz9FPBfOp3c=
-github.com/pymq/systray-fyne v1.10.1-0.20261211112256-8f4a751ca313 h1:aZzyQ8FfMIVmkiLH7PP4j9+WACiwhq3ZaL3Z/hm31js=
-github.com/pymq/systray-fyne v1.10.1-0.20261211112256-8f4a751ca313/go.mod h1:RVwqP9nYMo7h5zViCBHri2FgjXF7H2cub7MAq4NSoLs=
+github.com/pymq/systray-fyne v1.10.1-0.20270101093642-b6657a19fdfc h1:Q7aaaHXI0zyIBk0Ju5jT9gAj085f7K4/ICuI66RSyLA=
+github.com/pymq/systray-fyne v1.10.1-0.20270101093642-b6657a19fdfc/go.mod h1:RVwqP9nYMo7h5zViCBHri2FgjXF7H2cub7MAq4NSoLs=
 github.com/pymq/zenity v0.0.0-20230509161854-c117c448544d h1:vrhQkfRgAGr/dUCtJ3bUg16FbHjw6Yl8CKz0eF9NdeM=
 github.com/pymq/zenity v0.0.0-20230509161854-c117c448544d/go.mod h1:FzjqP1loicusCFJTdIt5Oqbmoj2zySHpM0RsgJeeCbk=
 github.com/quic-go/go-ossfuzz-seeds v0.1.0 h1:APacT+iIaNF6fd8AGEiN3bT/Jtkd2jz4v4TzM7MFjy0=

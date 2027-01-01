@@ -3,7 +3,7 @@ module awl-tray
 go 1.27.3
 
 replace (
-	fyne.io/systray => github.com/pymq/systray-fyne v1.10.1-0.20261211112256-8f4a751ca313
+	fyne.io/systray => github.com/pymq/systray-fyne v1.10.1-0.20270101093642-b6657a19fdfc
 	github.com/anywherelan/awl => ../../
 	github.com/godbus/dbus/v5 => github.com/pymq/dbus/v5 v5.0.5-0.20261211112248-18d39f9fe829
 	github.com/haxii/socks5 => github.com/anywherelan/socks5 v0.0.0-20260412023451-3f08306d7836
@@ -13,7 +13,7 @@ replace (
 )
 
 require (
-	fyne.io/systray v1.12.2
+	fyne.io/systray v1.12.3
 	github.com/GrigoryKrasnochub/updaterini v0.1.0
 	github.com/Kodeworks/golang-image-ico v0.0.0-20141118225523-73f0f4cfade9
 	github.com/anywherelan/awl v0.0.0-00010101000000-000000000000
