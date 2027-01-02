@@ -161,7 +161,7 @@ func TestRemovePeer(t *testing.T) {
 
 	ts.makeFriends(peer2, peer1)
 	grantExitNodePermission(ts, peer2, peer1)
-	peer1.app.SOCKS5.SetProxyPeerID(peer2.PeerID())
+	ts.NoError(peer1.app.SOCKS5.SetProxyPeerID(peer2.PeerID()))
 
 	// Remove peer2 from peer1
 	err := peer1.api.RemovePeer(peer2.PeerID())
@@ -173,6 +173,8 @@ func TestRemovePeer(t *testing.T) {
 	_, blockedPeerExists := peer1.app.Conf.GetBlockedPeer(peer2.PeerID())
 	ts.True(blockedPeerExists)
 	ts.Empty(peer1.app.SOCKS5.GetProxyPeerID(), "a removed peer is no longer the exit node")
+	ts.ErrorIs(peer1.app.SOCKS5.SetProxyPeerID(peer2.PeerID()), service.ErrUnknownPeer)
+	ts.Empty(peer1.app.SOCKS5.GetProxyPeerID(), "a stale click cannot reselect a removed peer")
 
 	time.Sleep(500 * time.Millisecond)
 	peer1From2, err := peer2.api.KnownPeerConfig(peer1.PeerID())
@@ -1031,10 +1033,9 @@ func TestUpdateUseAsExitNodeConfig(t *testing.T) {
 		return !peer2Config.AllowedUsingAsExitNode && peer2Config.WeAllowUsingAsExitNode
 	}, 15*time.Second, 100*time.Millisecond)
 
-	peer1.app.Conf.Lock()
-	peer1Socks5UsingPeerID := peer1.app.Conf.SOCKS5.UsingPeerID
-	peer1.app.Conf.Unlock()
-	ts.Equal("", peer1Socks5UsingPeerID)
+	ts.Empty(peer1.app.SOCKS5.GetProxyPeerID())
+	ts.Error(peer1.app.SOCKS5.SetProxyPeerID(peer2.PeerID()))
+	ts.Empty(peer1.app.SOCKS5.GetProxyPeerID(), "a stale click cannot undo a revocation")
 
 	availableProxies, err = peer1.api.ListAvailableProxies()
 	ts.NoError(err)
@@ -1053,10 +1054,10 @@ func TestUpdateUseAsExitNodeConfig(t *testing.T) {
 
 	// Testing API
 	err = peer1.api.UpdateProxySettings(peer2.PeerID())
-	ts.ErrorContains(err, "peer doesn't allow using as exit node")
+	ts.EqualError(err, "status code: 400, error: peer doesn't allow using as exit node")
 
 	err = peer2.api.UpdateProxySettings("asd")
-	ts.ErrorContains(err, "peer not found")
+	ts.EqualError(err, "status code: 404, error: peer not found")
 
 	info, err = peer2.api.PeerInfo()
 	ts.NoError(err)
@@ -1913,7 +1914,7 @@ func TestSOCKS5ProxyFallbackToOldProtocol(t *testing.T) {
 		return peer2Config.AllowedUsingAsExitNode
 	}, 15*time.Second, 100*time.Millisecond)
 
-	peer1.app.SOCKS5.SetProxyPeerID(peer2.PeerID())
+	ts.NoError(peer1.app.SOCKS5.SetProxyPeerID(peer2.PeerID()))
 	peer1.app.SOCKS5.SetBypassLocalAwl(false)
 	peer2.app.SOCKS5.SetExitNodeRulesEnabled(false)
 
@@ -1975,7 +1976,7 @@ func TestSOCKS5ProxyWithLocalAuth(t *testing.T) {
 		return peer2Config.AllowedUsingAsExitNode
 	}, 15*time.Second, 100*time.Millisecond)
 
-	peer1.app.SOCKS5.SetProxyPeerID(peer2.PeerID())
+	ts.NoError(peer1.app.SOCKS5.SetProxyPeerID(peer2.PeerID()))
 	peer1.app.SOCKS5.SetBypassLocalAwl(false)
 	peer2.app.SOCKS5.SetExitNodeRulesEnabled(false)
 
@@ -2000,7 +2001,7 @@ func TestSOCKS5ExitNodeRefusesLocalTargets(t *testing.T) {
 	exitNode := ts.NewTestPeer(true)
 	ts.makeFriends(exitNode, client)
 	clientIP := grantExitNodePermission(ts, exitNode, client)
-	client.app.SOCKS5.SetProxyPeerID(exitNode.PeerID())
+	ts.NoError(client.app.SOCKS5.SetProxyPeerID(exitNode.PeerID()))
 	// The client would handle these targets itself.
 	client.app.SOCKS5.SetBypassLocalAwl(false)
 
@@ -2063,7 +2064,7 @@ func TestSOCKS5ClientHandlesLocalTargets(t *testing.T) {
 
 	ts.makeFriends(exitNode, client)
 	grantExitNodePermission(ts, exitNode, client)
-	client.app.SOCKS5.SetProxyPeerID(exitNode.PeerID())
+	ts.NoError(client.app.SOCKS5.SetProxyPeerID(exitNode.PeerID()))
 
 	checkLocalTargets()
 	ts.ErrorContains(dial(net.JoinHostPort("0.0.0.0", apiPort)), "not allowed by ruleset")
@@ -2073,6 +2074,10 @@ func TestSOCKS5ClientHandlesLocalTargets(t *testing.T) {
 	ts.Eventually(func() bool {
 		return !client.app.P2p.IsConnected(exitNode.app.P2p.PeerID())
 	}, 15*time.Second, 50*time.Millisecond)
+	// The API still accepts an explicit selection while the peer is offline.
+	ts.NoError(client.api.UpdateProxySettings(""))
+	ts.NoError(client.api.UpdateProxySettings(exitNode.PeerID()))
+	ts.Equal(exitNode.PeerID(), client.app.SOCKS5.GetProxyPeerID())
 	ts.ErrorContains(dial("192.0.2.1:80"), "general SOCKS server failure")
 	ts.Contains(ts.fetchMetrics(client), `awl_socks5_errors_total{direction="client",reason="peer_offline"}`)
 }

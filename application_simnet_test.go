@@ -322,7 +322,7 @@ func TestSimulatedSOCKS5ProxyPerformance(t *testing.T) {
 			}, 2*time.Second, 100*time.Millisecond)
 
 			// Set peer2 as proxy for peer1
-			peer1.app.SOCKS5.SetProxyPeerID(peer2.PeerID())
+			ts.NoError(peer1.app.SOCKS5.SetProxyPeerID(peer2.PeerID()))
 			peer1.app.SOCKS5.SetBypassLocalAwl(false)
 			peer2.app.SOCKS5.SetExitNodeRulesEnabled(false)
 

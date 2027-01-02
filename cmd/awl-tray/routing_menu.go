@@ -1,74 +1,51 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 
 	"fyne.io/systray"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
 
-// routingPeer is a small adapter type so the unified menu can consume
-// entity.AvailableProxy and entity.AvailableVPNGateway with one shape.
 type routingPeer struct {
-	PeerID    string
-	PeerName  string
-	Connected bool
+	PeerID  string
+	Name    string
+	Status  string
+	Enabled bool
 }
 
-// routingMenuConfig parameterises routingMenu so the same submenu structure
-// powers both the SOCKS5 Proxy and the VPN Gateway entries.
-//
-// Field semantics:
-//   - listPeers — current set of valid candidates (offline peers included; the
-//     menu shows them disabled). Order is honored by the UI.
-//   - currentSelection — peerID + whether routing through that peer is
-//     currently active. For SOCKS5: enabled = (peerID != ""). For VPN Gateway:
-//     enabled = Conf.VPNGateway.ClientEnabled.
-//   - selectPeer / disable — actions invoked from menu clicks. Errors are
-//     surfaced via handleErrorWithDialog; the menu reconciles to the new
-//     state on the subsequent refresh().
-//   - serveLabel / serveCurrent / serveSet — present only for the VPN gateway
-//     menu's "Serve as VPN gateway" toggle. serveLabel == "" disables the
-//     toggle entirely (proxy menu has no analogue).
+func newRoutingPeer(id, name string, connected bool) routingPeer {
+	// Offline peers are still selectable.
+	p := routingPeer{PeerID: id, Name: cmp.Or(name, id), Enabled: true}
+	if !connected {
+		p.Status = "offline"
+	}
+	return p
+}
+
+func (p routingPeer) label() string {
+	if p.Status != "" {
+		return p.Name + " (" + p.Status + ")"
+	}
+	return p.Name
+}
+
 type routingMenuConfig struct {
 	noneLabel  string
 	emptyLabel string
 	serveLabel string
 
-	listPeers        func() []routingPeer
-	currentSelection func() (peerID string, enabled bool)
-	selectPeer       func(peerID string) error
-	disable          func()
-	serveCurrent     func() bool
-	serveSet         func(bool) error
+	listPeers    func() (peers []routingPeer, selectedID string)
+	selectPeer   func(peerID string) error // empty ID clears the selection
+	serveCurrent func() bool
+	serveSet     func(bool) error
 }
 
-// routingMenu owns one top-level submenu (Proxy or VPN Gateway) and reconciles
-// its contents with Application state on each refresh.
-//
-// Architecture note — fyne/systray on Linux (libdbusmenu/AppIndicator) does not
-// survive dynamic Remove(): after Remove() the desktop side keeps rendering the
-// old item, clicks on it arrive with an ID that no longer exists, and the click
-// is dropped with "systray error: no menu item with ID N" (see fyne-io/systray
-// PR #102 / issue #72). To stay clear of it, after the initial build we never
-// Remove() anything: static items (info rows, None, serve) are created once,
-// and the peer area is an append-only pool of slots. Each click looks up the
-// current peer for its slot.
-//
-// Layout (top-to-bottom inside the submenu):
-//
-//	Public IP: …          ← info row 1 (Hide() when nothing selected)
-//	Ping: …               ← info row 2
-//	Via relay: …          ← info row 3
-//	_______________
-//	None (no proxy / disabled)
-//	_______________       ← gateway only
-//	Serve as exit node    ← gateway only
-//	_______________
-//	No proxies available  ← empty-state, Show() iff len(peers)==0
-//	peer A                ← peer slots, append-only
-//	peer B
-//	…
+// routingMenu owns one submenu (Proxy or VPN Gateway). A desktop panel
+// can deliver a click after the list has changed. Never reuse an item's
+// native ID for another peer, even if the old peer is no longer listed.
 type routingMenu struct {
 	tray *Tray
 	root *systray.MenuItem
@@ -86,14 +63,10 @@ type routingMenu struct {
 	serveSeparator *systray.MenuItem // nil if cfg.serveLabel == ""
 	serveSubmenu   *systray.MenuItem // nil if cfg.serveLabel == ""
 	peersSeparator *systray.MenuItem
-	// emptySubmenu is shown only when len(peers)==0. Note that hidden peer
-	// slots (left over from a previous larger peer set) coexist with it
-	// without conflict — they're Hide()d, so the user only sees the
-	// "No proxies available" row.
-	emptySubmenu *systray.MenuItem
+	emptySubmenu   *systray.MenuItem
 
-	peerSlots []*systray.MenuItem
-	slotPeers []routingPeer // parallel to peerSlots; zero value == slot is hidden
+	peerItems map[string]*systray.MenuItem
+	visible   map[string]bool
 }
 
 func (t *Tray) newRoutingMenu(root *systray.MenuItem, cfg routingMenuConfig) *routingMenu {
@@ -109,16 +82,15 @@ func (m *routingMenu) refresh() {
 		m.tray.serverMu.RUnlock()
 		return
 	}
-	peers := m.cfg.listPeers()
-	selectedPeerID, enabled := m.cfg.currentSelection()
+	peers, selectedPeerID := m.cfg.listPeers()
 	serving := m.cfg.serveCurrent != nil && m.cfg.serveCurrent()
-	info := m.readInfo(enabled, selectedPeerID)
+	info := m.readInfo(selectedPeerID)
 	m.tray.serverMu.RUnlock()
 
 	if m.noneSubmenu == nil {
 		m.initialBuild()
 	}
-	setChecked(m.noneSubmenu, !enabled)
+	setChecked(m.noneSubmenu, selectedPeerID == "")
 	if m.serveSubmenu != nil {
 		setChecked(m.serveSubmenu, serving)
 	}
@@ -129,51 +101,56 @@ func (m *routingMenu) refresh() {
 		m.emptySubmenu.Hide()
 	}
 
-	// Grow the slot pool to cover len(peers). Slots are created once and never
-	// removed; spare slots beyond len(peers) are hidden below.
-	for len(m.peerSlots) < len(peers) {
-		idx := len(m.peerSlots)
-		slot := m.root.AddSubMenuItemCheckbox("", "", false)
-		m.peerSlots = append(m.peerSlots, slot)
-		m.slotPeers = append(m.slotPeers, routingPeer{})
-		m.onClick(slot, func() error {
-			if id := m.slotPeers[idx].PeerID; id != "" {
-				return m.cfg.selectPeer(id)
-			}
-			return nil
-		})
-	}
-
-	for i, slot := range m.peerSlots {
-		if i >= len(peers) {
-			m.slotPeers[i] = routingPeer{}
-			slot.Hide()
-			continue
-		}
-		p := peers[i]
-		m.slotPeers[i] = p
-		label := p.PeerName
-		if !p.Connected {
-			label += " (offline)"
-		}
-		slot.SetTitle(label)
-		if p.Connected {
-			slot.Enable()
-		} else {
-			slot.Disable()
-		}
-		setChecked(slot, enabled && p.PeerID == selectedPeerID)
-		slot.Show()
-	}
-
+	m.refreshPeers(peers, selectedPeerID)
 	m.refreshInfoRows(info)
 }
 
-// initialBuild lays out the static items (info rows, separator, None, optional
-// serve, empty-state) exactly once. Peer slots are created lazily on demand
-// in refresh() — they always live at the bottom of the submenu because the
-// systray API has no insert-at-index, only append.
+func (m *routingMenu) refreshPeers(peers []routingPeer, selectedID string) {
+	// Sort the first batch by name regardless of connectivity. Later
+	// arrivals append without moving any existing action under the cursor.
+	if len(m.peerItems) == 0 {
+		slices.SortFunc(peers, func(a, b routingPeer) int {
+			return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.PeerID, b.PeerID))
+		})
+	}
+
+	visible := make(map[string]bool, len(peers))
+	for _, p := range peers {
+		id := p.PeerID
+		visible[id] = true
+		item := m.peerItems[id]
+		if item == nil {
+			item = m.root.AddSubMenuItemCheckbox(p.label(), "", false)
+			m.peerItems[id] = item
+			m.onClick(item, func() error { return m.cfg.selectPeer(id) })
+		} else {
+			item.SetTitle(p.label())
+		}
+		if p.Enabled {
+			item.Enable()
+		} else {
+			item.Disable()
+		}
+		setChecked(item, id == selectedID)
+		if !m.visible[id] {
+			item.Show()
+		}
+	}
+
+	// Hide keeps the original click binding if permission is granted again.
+	// Remove closes ClickedCh and can race with a pending native click.
+	for id := range m.visible {
+		if !visible[id] {
+			item := m.peerItems[id]
+			item.Disable()
+			item.Hide()
+		}
+	}
+	m.visible = visible
+}
+
 func (m *routingMenu) initialBuild() {
+	m.peerItems = make(map[string]*systray.MenuItem)
 	m.infoIPSubmenu = m.root.AddSubMenuItem("", "")
 	m.infoIPSubmenu.Disable()
 	m.infoPingSubmenu = m.root.AddSubMenuItem("", "")
@@ -184,17 +161,19 @@ func (m *routingMenu) initialBuild() {
 	m.infoSeparator.Disable()
 
 	m.noneSubmenu = m.root.AddSubMenuItemCheckbox(m.cfg.noneLabel, "", false)
-	m.onClick(m.noneSubmenu, func() error {
-		m.cfg.disable()
-		return nil
-	})
+	m.onClick(m.noneSubmenu, func() error { return m.cfg.selectPeer("") })
 
 	if m.cfg.serveLabel != "" {
 		m.serveSeparator = m.root.AddSubMenuItem("_______________", "")
 		m.serveSeparator.Disable()
 		m.serveSubmenu = m.root.AddSubMenuItemCheckbox(m.cfg.serveLabel, "", false)
 		m.onClick(m.serveSubmenu, func() error {
-			return m.cfg.serveSet(!m.cfg.serveCurrent())
+			// The API may already have made the change shown by this click.
+			shown := m.serveSubmenu.Checked()
+			if shown != m.cfg.serveCurrent() {
+				return nil
+			}
+			return m.cfg.serveSet(!shown)
 		})
 	}
 
@@ -225,8 +204,8 @@ type routingInfo struct {
 	publicIP, ping, relay string
 }
 
-func (m *routingMenu) readInfo(enabled bool, selectedPeerID string) routingInfo {
-	if !enabled || selectedPeerID == "" {
+func (m *routingMenu) readInfo(selectedPeerID string) routingInfo {
+	if selectedPeerID == "" {
 		return routingInfo{}
 	}
 	pid, err := peer.Decode(selectedPeerID)

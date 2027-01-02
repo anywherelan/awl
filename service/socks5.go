@@ -124,11 +124,24 @@ func (s *SOCKS5) ListAvailableProxies() []entity.AvailableProxy {
 	return proxies
 }
 
-func (s *SOCKS5) SetProxyPeerID(peerID string) {
+// SetProxyPeerID selects a permitted exit node, even if it is offline.
+// An empty ID clears the selection.
+func (s *SOCKS5) SetProxyPeerID(peerID string) error {
 	s.conf.Lock()
+	defer s.conf.Unlock()
+
+	if peerID != "" {
+		peer, ok := s.conf.GetPeerUnlocked(peerID)
+		if !ok {
+			return ErrUnknownPeer
+		}
+		if !peer.AllowedUsingAsExitNode {
+			return errors.New("peer doesn't allow using as exit node")
+		}
+	}
 	s.conf.SOCKS5.UsingPeerID = peerID
-	s.conf.Unlock()
 	s.conf.Save()
+	return nil
 }
 
 func (s *SOCKS5) GetProxyPeerID() string {

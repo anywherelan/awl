@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 
@@ -8,6 +9,7 @@ import (
 
 	"github.com/anywherelan/awl/config"
 	"github.com/anywherelan/awl/entity"
+	"github.com/anywherelan/awl/service"
 )
 
 // @Tags		Settings
@@ -180,16 +182,12 @@ func (h *Handler) UpdateProxySettings(c echo.Context) (err error) {
 		return c.JSON(http.StatusBadRequest, ErrorMessage(err.Error()))
 	}
 
-	peer, ok := h.conf.GetPeer(req.UsingPeerID)
-	if req.UsingPeerID == "" {
-		// ok
-	} else if !ok {
-		return c.JSON(http.StatusNotFound, ErrorMessage("peer not found"))
-	} else if !peer.AllowedUsingAsExitNode {
-		return c.JSON(http.StatusBadRequest, ErrorMessage("peer doesn't allow using as exit node"))
+	if err := h.socks5.SetProxyPeerID(req.UsingPeerID); err != nil {
+		if errors.Is(err, service.ErrUnknownPeer) {
+			return c.JSON(http.StatusNotFound, ErrorMessage("peer not found"))
+		}
+		return c.JSON(http.StatusBadRequest, ErrorMessage(err.Error()))
 	}
-
-	h.socks5.SetProxyPeerID(req.UsingPeerID)
 
 	return c.NoContent(http.StatusOK)
 }

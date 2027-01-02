@@ -184,37 +184,20 @@ func (t *Tray) initTray() {
 
 	t.proxyMenu = systray.AddMenuItem("Proxy", "")
 	t.proxyRouting = t.newRoutingMenu(t.proxyMenu, routingMenuConfig{
-		noneLabel:        "None (no proxy)",
-		emptyLabel:       `No proxies available — set "Allow as exit node" on a remote device`,
-		listPeers:        t.listProxyPeers,
-		currentSelection: t.currentProxySelection,
-		selectPeer: func(peerID string) error {
-			t.app.SOCKS5.SetProxyPeerID(peerID)
-			return nil
-		},
-		disable: func() {
-			t.app.SOCKS5.SetProxyPeerID("")
-		},
+		noneLabel:  "None (no proxy)",
+		emptyLabel: `No proxies available — set "Allow as exit node" on a remote device`,
+		listPeers:  t.listProxyPeers,
+		selectPeer: t.selectProxy,
 	})
 	t.onClick(t.proxyMenu, t.proxyRouting.refresh)
 
 	if service.VPNGatewayClientSupported() == nil {
 		t.gatewayMenu = systray.AddMenuItem("VPN Gateway", "")
 		cfg := routingMenuConfig{
-			noneLabel:        "None (disabled)",
-			emptyLabel:       `No VPN gateways available — set "Allow as exit node" on a remote device`,
-			listPeers:        t.listGatewayPeers,
-			currentSelection: t.currentGatewaySelection,
-			selectPeer: func(peerIDStr string) error {
-				gatewayPeerID, err := peer.Decode(peerIDStr)
-				if err != nil {
-					return err
-				}
-				return t.app.VPNGateway.EnableClient(gatewayPeerID)
-			},
-			disable: func() {
-				t.app.VPNGateway.DisableClient()
-			},
+			noneLabel:  "None (disabled)",
+			emptyLabel: `No VPN gateways available — set "Allow as exit node" on a remote device`,
+			listPeers:  t.listGatewayPeers,
+			selectPeer: t.selectGateway,
 		}
 		// Only expose the "Serve as VPN gateway" toggle on platforms where
 		// server mode actually runs. Empty serveLabel makes routingMenu skip
@@ -226,8 +209,12 @@ func (t *Tray) initTray() {
 				defer t.app.Conf.RUnlock()
 				return t.app.Conf.VPNGateway.ServerEnabled
 			}
-			cfg.serveSet = func(b bool) error {
-				return t.app.VPNGateway.SetServerEnabled(b)
+			cfg.serveSet = func(enabled bool) error {
+				if err := t.app.VPNGateway.SetServerEnabled(enabled); err != nil {
+					return err
+				}
+				go t.app.AuthStatus.ExchangeStatusInfoWithAllKnownPeers(t.app.Ctx())
+				return nil
 			}
 		}
 		t.gatewayRouting = t.newRoutingMenu(t.gatewayMenu, cfg)
@@ -303,39 +290,68 @@ func (t *Tray) showServerStatus() {
 	t.restartMenu.Enable()
 }
 
-// listProxyPeers / currentProxySelection adapt the SOCKS5 service to the
-// shape expected by routingMenu.
-func (t *Tray) listProxyPeers() []routingPeer {
+func (t *Tray) selectProxy(id string) error {
+	return t.app.SOCKS5.SetProxyPeerID(id)
+}
+
+func (t *Tray) selectGateway(id string) error {
+	if id == "" {
+		t.app.VPNGateway.DisableClient()
+		return nil
+	}
+	pid, err := peer.Decode(id)
+	if err != nil {
+		return err
+	}
+	return t.app.VPNGateway.EnableClient(pid)
+}
+
+func (t *Tray) listProxyPeers() ([]routingPeer, string) {
 	proxies := t.app.SOCKS5.ListAvailableProxies()
 	out := make([]routingPeer, len(proxies))
 	for i, p := range proxies {
-		out[i] = routingPeer{PeerID: p.PeerID, PeerName: p.PeerName, Connected: p.Connected}
+		out[i] = newRoutingPeer(p.PeerID, p.PeerName, p.Connected)
 	}
-	return out
+	return out, t.app.SOCKS5.GetProxyPeerID()
 }
 
-func (t *Tray) currentProxySelection() (string, bool) {
+func (t *Tray) listGatewayPeers() ([]routingPeer, string) {
 	t.app.Conf.RLock()
-	id := t.app.Conf.SOCKS5.UsingPeerID
+	gw := t.app.Conf.VPNGateway
 	t.app.Conf.RUnlock()
-	return id, id != ""
-}
-
-// listGatewayPeers / currentGatewaySelection adapt the VPN gateway state to
-// the shape expected by routingMenu.
-func (t *Tray) listGatewayPeers() []routingPeer {
-	gateways := t.app.VPNGateway.ListAvailableVPNGateways()
-	out := make([]routingPeer, len(gateways))
-	for i, g := range gateways {
-		out[i] = routingPeer{PeerID: g.PeerID, PeerName: g.PeerName, Connected: g.Connected}
+	selectedID := ""
+	if gw.ClientEnabled {
+		selectedID = gw.GatewayPeerID
 	}
-	return out
-}
 
-func (t *Tray) currentGatewaySelection() (string, bool) {
-	t.app.Conf.RLock()
-	defer t.app.Conf.RUnlock()
-	return t.app.Conf.VPNGateway.GatewayPeerID, t.app.Conf.VPNGateway.ClientEnabled
+	gateways := t.app.VPNGateway.ListAvailableVPNGateways()
+	out := make([]routingPeer, len(gateways), len(gateways)+1)
+	selectedListed := false
+	for i, g := range gateways {
+		out[i] = newRoutingPeer(g.PeerID, g.PeerName, g.Connected)
+		if g.PeerID == selectedID {
+			selectedListed = true
+		}
+	}
+	if selectedID == "" || selectedListed {
+		return out, selectedID
+	}
+
+	// Losing permission does not disable the VPN client. Keep the bound
+	// gateway checked and let the user turn it off explicitly via None.
+	name, reason := selectedID, "unavailable"
+	if kp, ok := t.app.Conf.GetPeer(selectedID); ok {
+		if kp.DisplayName() != "" {
+			name = kp.DisplayName()
+		}
+		if !kp.AllowedUsingAsExitNode {
+			reason = "access revoked"
+		} else if !kp.RemoteVPNGatewayServerEnabled {
+			reason = "gateway disabled"
+		}
+	}
+	out = append(out, routingPeer{PeerID: selectedID, Name: name, Status: reason})
+	return out, selectedID
 }
 
 func (t *Tray) setPeersConnectedCounter(peers int) {
