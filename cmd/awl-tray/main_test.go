@@ -56,8 +56,8 @@ func TestQuitDuringServerChange(t *testing.T) {
 			if phase == "startup" {
 				release := make(chan struct{})
 				resume = func() { close(release) }
-				tray.initApp = func(app *awl.Application) error {
-					if tray.app != nil {
+				tray.server.initApp = func(app *awl.Application) error {
+					if tray.server.app != nil {
 						t.Error("published an uninitialized server")
 					}
 					app.Conf = conf
@@ -67,11 +67,11 @@ func TestQuitDuringServerChange(t *testing.T) {
 				}
 			} else {
 				// Block the old server's final config flush until Quit.
-				tray.app = &awl.Application{Conf: conf}
-				tray.unsubscribe = func() { close(started) }
+				tray.server.app = &awl.Application{Conf: conf}
+				tray.server.unsubscribe = func() { close(started) }
 				conf.Lock()
 				resume = conf.Unlock
-				tray.initApp = func(*awl.Application) error {
+				tray.server.initApp = func(*awl.Application) error {
 					return errors.New("started a replacement server after Quit")
 				}
 			}
@@ -79,7 +79,10 @@ func TestQuitDuringServerChange(t *testing.T) {
 			defer resume()
 
 			result := make(chan error, 1)
-			go func() { result <- tray.replaceServer(true) }()
+			go func() {
+				_, err := tray.server.replace(tray.ctx, true)
+				result <- err
+			}()
 			waitFor(t, started)
 			done := shutdownAsync(tray)
 			waitFor(t, tray.ctx.Done())
@@ -88,7 +91,7 @@ func TestQuitDuringServerChange(t *testing.T) {
 			if err := <-result; err != nil {
 				t.Fatal(err)
 			}
-			if tray.currentServer() != nil {
+			if tray.server.current() != nil {
 				t.Fatal("server still running after Quit")
 			}
 			if _, err := os.Stat(filepath.Join(dir, config.AppConfigFilename)); err != nil {
@@ -101,8 +104,8 @@ func TestQuitDuringServerChange(t *testing.T) {
 func TestShutdownWhileMenuIsBlocked(t *testing.T) {
 	t.Setenv(config.AppDataDirEnvKey, t.TempDir())
 	tray := newTray()
-	tray.app = &awl.Application{Conf: config.NewConfig(appType, nil)}
-	t.Cleanup(tray.app.Conf.Close)
+	tray.server.app = &awl.Application{Conf: config.NewConfig(appType, nil)}
+	t.Cleanup(tray.server.app.Conf.Close)
 	go tray.run()
 
 	// A native menu setter can wait for the same thread that calls onExit.
@@ -114,7 +117,7 @@ func TestShutdownWhileMenuIsBlocked(t *testing.T) {
 	})
 	waitFor(t, blocked)
 	waitFor(t, shutdownAsync(tray))
-	if tray.currentServer() != nil {
+	if tray.server.current() != nil {
 		t.Fatal("server still running after shutdown")
 	}
 }
@@ -126,7 +129,7 @@ func TestClickDuringRestart(t *testing.T) {
 		item := &systray.MenuItem{ClickedCh: make(chan struct{})}
 		started, release := make(chan struct{}), make(chan struct{})
 		starts := 0
-		tray.initApp = func(*awl.Application) error {
+		tray.server.initApp = func(*awl.Application) error {
 			starts++
 			if starts == 1 {
 				close(started)
@@ -135,7 +138,7 @@ func TestClickDuringRestart(t *testing.T) {
 			return errors.New("test startup failure")
 		}
 		go tray.run()
-		tray.onClick(item, func() { _ = tray.replaceServer(true) })
+		tray.onClick(item, func() { _, _ = tray.server.replace(tray.ctx, true) })
 		item.ClickedCh <- struct{}{}
 		<-started
 		item.ClickedCh <- struct{}{}

@@ -13,16 +13,9 @@ import (
 	"github.com/anywherelan/awl/update"
 )
 
-func (t *Tray) getConfig() (*config.Config, error) {
-	if app := t.currentServer(); app != nil {
-		return app.Conf, nil
-	}
-	return config.LoadConfigReadOnly(appType)
-}
-
 // Run one check at a time. A slow request cannot overlap the next tick.
 func (t *Tray) autoCheckUpdates() {
-	conf, err := t.getConfig()
+	conf, err := t.server.config()
 	if err != nil {
 		logger.Errorf("init awl tray: load config %v", err)
 		return
@@ -60,7 +53,7 @@ func (t *Tray) autoCheckUpdates() {
 }
 
 func (t *Tray) checkForUpdates() (update.UpdateService, error) {
-	conf, err := t.getConfig()
+	conf, err := t.server.config()
 	if err != nil {
 		return update.UpdateService{}, fmt.Errorf("update: read config: %w", err)
 	}
@@ -78,14 +71,14 @@ func (t *Tray) checkForUpdates() (update.UpdateService, error) {
 }
 
 func (t *Tray) onClickUpdate() {
-	app := t.currentServer()
+	app := t.server.current()
 	t.updateMenu.SetTitle("Checking...")
 	t.updateMenu.Disable()
 	go func() {
 		service, err := t.checkForUpdates()
 		t.post(func() {
 			switch {
-			case t.currentServer() != app:
+			case t.server.current() != app:
 				t.finishUpdate(nil)
 			case err != nil:
 				t.finishUpdate(err)
@@ -117,7 +110,7 @@ func (t *Tray) finishUpdate(err error) {
 }
 
 func (t *Tray) confirmUpdate(service update.UpdateService) {
-	app := t.currentServer()
+	app := t.server.current()
 	message := fmt.Sprintf("New version available!\nAvailable version %s: %s.\nCurrent version %s.",
 		service.NewVersion.VersionTag(), service.NewVersion.VersionName(), config.Version)
 	label := "Open Download Page"
@@ -132,7 +125,7 @@ func (t *Tray) confirmUpdate(service update.UpdateService) {
 	go func() {
 		ok := showQuestionDialog("Anywherelan new version available", message, label)
 		t.post(func() {
-			if !ok || t.currentServer() != app {
+			if !ok || t.server.current() != app {
 				t.finishUpdate(nil)
 				return
 			}
@@ -158,7 +151,7 @@ func (t *Tray) installUpdate(service update.UpdateService) {
 			if err != nil {
 				t.editConfigMenu.Enable()
 				t.startStopMenu.Enable()
-				if t.currentServer() != nil {
+				if t.server.current() != nil {
 					t.restartMenu.Enable()
 				}
 				t.finishUpdate(fmt.Errorf("update: updating process: %w", err))
