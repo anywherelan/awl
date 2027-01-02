@@ -2761,7 +2761,9 @@ func TestIPv6DisabledOnOneSide(t *testing.T) {
 	kp, _ = peer2.app.Conf.GetPeer(peer1.PeerID())
 	ts.False(kp.RemoteIPv6Enabled)
 	ts.Empty(kp.IPAddrV6)
-	ts.Empty(peer2.app.Conf.DNSNamesMappingV6())
+	dnsMappingV6 := peer2.app.Conf.DNSNamesMappingV6()
+	ts.NotContains(dnsMappingV6, peer1.PeerID())
+	ts.NotContains(dnsMappingV6, kp.DomainName)
 }
 
 func TestIPv6InvalidIPNetV6FailsInit(t *testing.T) {
@@ -3134,6 +3136,49 @@ func TestDNSHostListener(t *testing.T) {
 		ts.Len(response.Answer, 1)
 		ts.Equal(config.AdminHttpServerIP, response.Answer[0].(*dns.A).A.String())
 	}
+}
+
+// TestDNSResolvesOwnName: a node resolves its own name and peer ID to its own
+// VPN address, as its peers do, and serves a new name once it is renamed.
+func TestDNSResolvesOwnName(t *testing.T) {
+	if runtime.GOOS == "android" {
+		t.Skip("Android DNS always uses the netstack")
+	}
+	ts := NewTestSuite(t)
+	peer := ts.NewTestPeerWithConfig(func(c *config.Config) {
+		c.P2pNode.Name = "My Laptop"
+		c.DNS.DisableDNS = false
+		c.DNS.UseHostListener = true
+		c.DNS.ListenAddress = netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), freeDNSHostPort(t)).String()
+	})
+
+	resolve := func(name string) (rcode int, addr string) {
+		query := new(dns.Msg)
+		query.SetQuestion(name+".awl.", dns.TypeA)
+		response, _, err := (&dns.Client{Timeout: 5 * time.Second}).Exchange(query, peer.app.Dns.AwlDNSAddress())
+		ts.NoError(err)
+		if len(response.Answer) == 0 {
+			return response.Rcode, ""
+		}
+		return response.Rcode, response.Answer[0].(*dns.A).A.String()
+	}
+	requireOwnIP := func(name string) {
+		rcode, addr := resolve(name)
+		ts.Equal(dns.RcodeSuccess, rcode)
+		ts.Equal(ownIP(peer), addr)
+	}
+
+	requireOwnIP("my_laptop")
+	requireOwnIP(strings.ToLower(peer.PeerID()))
+
+	ts.NoError(peer.api.UpdateMySettings("desktop"))
+	ts.Eventually(func() bool {
+		rcode, _ := resolve("desktop")
+		return rcode == dns.RcodeSuccess
+	}, 5*time.Second, 50*time.Millisecond)
+	requireOwnIP("desktop")
+	rcode, _ := resolve("my_laptop")
+	ts.Equal(dns.RcodeNameError, rcode, "the old name is not served after a rename")
 }
 
 func TestDNSInactiveReason(t *testing.T) {

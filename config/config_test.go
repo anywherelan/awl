@@ -136,6 +136,8 @@ func TestConfigReadOnlyDoesNotWrite(t *testing.T) {
 	conf := NewConfigReadOnly(AppTypeAwl)
 	require.Nil(t, conf.saveTrigger)
 	require.Nil(t, conf.emitter, "a read-only config must not hold an emitter")
+	require.Nil(t, conf.nodeNameEmitter, "a read-only config must not hold an emitter")
+	assert.NotPanics(t, func() { conf.SetNodeName("renamed") })
 
 	// Save is a no-op rather than a panic: it DPanics, which aborts in dev mode
 	// to surface the misuse but only logs otherwise.
@@ -244,10 +246,59 @@ func TestDNSNamesMappingV6(t *testing.T) {
 	}, conf.DNSNamesMappingV6())
 }
 
+// TestDNSNamesMappingOwnNames: our own address is served by our peer ID and
+// our normalized name. A reserved name is skipped, and a peer with the same
+// domain name keeps it, also where it has no address.
+func TestDNSNamesMappingOwnNames(t *testing.T) {
+	ownIP := netip.MustParseAddr("10.66.0.1")
+	ownIPv6 := netip.MustParseAddr("fd00:66::1")
+	newConf := func(name string, peers ...KnownPeer) *Config {
+		conf := &Config{
+			P2pNode:    P2pNodeConfig{PeerID: testPeerID, Name: name},
+			VPNConfig:  VPNConfig{IPNet: "10.66.0.1/16", IPNetV6: "fd00:66::1/48"},
+			KnownPeers: make(map[string]KnownPeer),
+		}
+		for _, kPeer := range peers {
+			conf.KnownPeers[kPeer.PeerID] = kPeer
+		}
+		return conf
+	}
+
+	conf := newConf("My Laptop", KnownPeer{PeerID: testPeerID2, DomainName: "nas", IPAddr: "10.66.0.3"})
+	assert.Equal(t, map[string]netip.Addr{
+		AdminHttpServerDomainName: netip.MustParseAddr(AdminHttpServerIP),
+		testPeerID:                ownIP,
+		"my_laptop":               ownIP,
+		testPeerID2:               netip.MustParseAddr("10.66.0.3"),
+		"nas":                     netip.MustParseAddr("10.66.0.3"),
+	}, conf.DNSNamesMapping())
+	assert.Equal(t, map[string]netip.Addr{
+		testPeerID:  ownIPv6,
+		"my_laptop": ownIPv6,
+	}, conf.DNSNamesMappingV6())
+
+	conf = newConf("NAS", KnownPeer{PeerID: testPeerID2, DomainName: "nas", IPAddr: "10.66.0.3"})
+	assert.Equal(t, netip.MustParseAddr("10.66.0.3"), conf.DNSNamesMapping()["nas"], "a peer keeps its domain name")
+	assert.NotContains(t, conf.DNSNamesMappingV6(), "nas", "a peer without IPv6 keeps its domain name too")
+	assert.Equal(t, ownIPv6, conf.DNSNamesMappingV6()[testPeerID])
+
+	conf = newConf("Admin")
+	assert.Equal(t, netip.MustParseAddr(AdminHttpServerIP), conf.DNSNamesMapping()[AdminHttpServerDomainName])
+	assert.NotContains(t, conf.DNSNamesMappingV6(), AdminHttpServerDomainName, "a reserved name is not ours")
+
+	conf = newConf(" ")
+	assert.Equal(t, map[string]netip.Addr{testPeerID: ownIPv6}, conf.DNSNamesMappingV6(), "no name, only the peer ID")
+
+	conf = newConf("laptop")
+	conf.VPNConfig.IPNetV6 = ""
+	assert.Equal(t, ownIP, conf.DNSNamesMapping()["laptop"])
+	assert.Empty(t, conf.DNSNamesMappingV6(), "IPv6 is off")
+}
+
 // TestSetDefaultsFixesDomainNames: loading a config gives every peer a
 // normalized domain name that no other peer has as a domain name or a peer ID,
-// and that is not reserved. Of two peers with one name, the one added first
-// keeps it.
+// and that is not reserved, as our own peer ID is. Of two peers with one name,
+// the one added first keeps it.
 func TestSetDefaultsFixesDomainNames(t *testing.T) {
 	added := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	peers := []KnownPeer{
@@ -259,8 +310,13 @@ func TestSetDefaultsFixesDomainNames(t *testing.T) {
 		{PeerID: "peer-compound", DomainName: "laptop.home", CreatedAt: added},
 		{PeerID: "peer-compound-dup", DomainName: "Laptop.Home", CreatedAt: added.Add(time.Hour)},
 		{PeerID: "peer-other-id", DomainName: "peer-nas", CreatedAt: added},
+		{PeerID: "peer-own-id", DomainName: "own-id", CreatedAt: added},
 	}
-	conf := &Config{dataDir: t.TempDir(), KnownPeers: make(map[string]KnownPeer)}
+	conf := &Config{
+		dataDir:    t.TempDir(),
+		P2pNode:    P2pNodeConfig{PeerID: "Own-ID"},
+		KnownPeers: make(map[string]KnownPeer),
+	}
 	for _, kPeer := range peers {
 		conf.KnownPeers[kPeer.PeerID] = kPeer
 	}
@@ -279,6 +335,7 @@ func TestSetDefaultsFixesDomainNames(t *testing.T) {
 		"peer-compound":     "laptop.home",
 		"peer-compound-dup": "laptop_0.home",
 		"peer-other-id":     "peer-nas_0",
+		"peer-own-id":       "own-id_0",
 	}, got)
 }
 
@@ -299,22 +356,27 @@ func TestSetDefaultsUpdateCheckInterval(t *testing.T) {
 }
 
 func TestUniqDomainName(t *testing.T) {
-	conf := &Config{KnownPeers: map[string]KnownPeer{
-		"peer-nas":      {PeerID: "peer-nas", DomainName: "nas"},
-		"peer-laptop":   {PeerID: "peer-laptop", DomainName: "laptop.home"},
-		"Peer-Upper-ID": {PeerID: "Peer-Upper-ID", DomainName: "upper"},
-	}}
+	conf := &Config{
+		P2pNode: P2pNodeConfig{PeerID: "Own-ID"},
+		KnownPeers: map[string]KnownPeer{
+			"peer-nas":      {PeerID: "peer-nas", DomainName: "nas"},
+			"peer-laptop":   {PeerID: "peer-laptop", DomainName: "laptop.home"},
+			"Peer-Upper-ID": {PeerID: "Peer-Upper-ID", DomainName: "upper"},
+		},
+	}
 
 	assert.True(t, conf.IsUniqDomainNameUnlocked("peer-nas", "nas"), "its own name")
 	assert.True(t, conf.IsUniqDomainNameUnlocked("peer-new", "laptop"))
 	assert.False(t, conf.IsUniqDomainNameUnlocked("peer-new", "nas"))
 	assert.False(t, conf.IsUniqDomainNameUnlocked("peer-new", "laptop.home"))
 	assert.False(t, conf.IsUniqDomainNameUnlocked("peer-new", "peer-upper-id"), "a peer ID, served as a name")
+	assert.False(t, conf.IsUniqDomainNameUnlocked("peer-new", "own-id"), "our own peer ID")
 	assert.False(t, conf.IsUniqDomainNameUnlocked("peer-new", AdminHttpServerDomainName))
 
 	assert.Equal(t, "nas_0", conf.GenUniqDomainNameUnlocked("peer-new", "NAS"))
 	assert.Equal(t, "laptop_0.home", conf.GenUniqDomainNameUnlocked("peer-new", "Laptop.Home"))
 	assert.Equal(t, "peer-upper-id_0", conf.GenUniqDomainNameUnlocked("peer-new", "Peer-Upper-ID"))
+	assert.Equal(t, "own-id_0", conf.GenUniqDomainNameUnlocked("peer-new", "Own-ID"))
 	assert.Equal(t, "admin_0", conf.GenUniqDomainNameUnlocked("peer-new", "Admin"))
 	assert.Equal(t, "ноутбук", conf.GenUniqDomainNameUnlocked("peer-new", "Ноутбук"))
 }
