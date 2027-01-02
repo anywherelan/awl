@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"sync"
 
 	"fyne.io/systray"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -53,9 +52,8 @@ type routingMenuConfig struct {
 // is dropped with "systray error: no menu item with ID N" (see fyne-io/systray
 // PR #102 / issue #72). To stay clear of it, after the initial build we never
 // Remove() anything: static items (info rows, None, serve) are created once,
-// and the peer area is an append-only pool of slots. Each slot has a single
-// long-lived click goroutine; details on slot/peer mapping live on
-// peerClickLoop.
+// and the peer area is an append-only pool of slots. Each click looks up the
+// current peer for its slot.
 //
 // Layout (top-to-bottom inside the submenu):
 //
@@ -75,11 +73,6 @@ type routingMenu struct {
 	tray *Tray
 	root *systray.MenuItem
 	cfg  routingMenuConfig
-
-	// mu serialises refresh and click handlers. Click goroutines read
-	// slotPeers[idx] under this lock to find out which peer the slot
-	// represents at the moment of the click.
-	mu sync.Mutex
 
 	infoIPSubmenu    *systray.MenuItem
 	infoPingSubmenu  *systray.MenuItem
@@ -108,22 +101,26 @@ func (t *Tray) newRoutingMenu(root *systray.MenuItem, cfg routingMenuConfig) *ro
 }
 
 func (m *routingMenu) refresh() {
-	if m == nil || m.root == nil || m.tray.app == nil {
+	if m == nil || m.root == nil {
 		return
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.tray.serverMu.RLock()
+	if m.tray.app == nil {
+		m.tray.serverMu.RUnlock()
+		return
+	}
+	peers := m.cfg.listPeers()
+	selectedPeerID, enabled := m.cfg.currentSelection()
+	serving := m.cfg.serveCurrent != nil && m.cfg.serveCurrent()
+	info := m.readInfo(enabled, selectedPeerID)
+	m.tray.serverMu.RUnlock()
 
 	if m.noneSubmenu == nil {
 		m.initialBuild()
 	}
-
-	peers := m.cfg.listPeers()
-	selectedPeerID, enabled := m.cfg.currentSelection()
-
 	setChecked(m.noneSubmenu, !enabled)
 	if m.serveSubmenu != nil {
-		setChecked(m.serveSubmenu, m.cfg.serveCurrent())
+		setChecked(m.serveSubmenu, serving)
 	}
 
 	if len(peers) == 0 {
@@ -139,7 +136,12 @@ func (m *routingMenu) refresh() {
 		slot := m.root.AddSubMenuItemCheckbox("", "", false)
 		m.peerSlots = append(m.peerSlots, slot)
 		m.slotPeers = append(m.slotPeers, routingPeer{})
-		go m.peerClickLoop(idx, slot)
+		m.onClick(slot, func() error {
+			if id := m.slotPeers[idx].PeerID; id != "" {
+				return m.cfg.selectPeer(id)
+			}
+			return nil
+		})
 	}
 
 	for i, slot := range m.peerSlots {
@@ -164,7 +166,7 @@ func (m *routingMenu) refresh() {
 		slot.Show()
 	}
 
-	m.refreshInfoRows(enabled, selectedPeerID)
+	m.refreshInfoRows(info)
 }
 
 // initialBuild lays out the static items (info rows, separator, None, optional
@@ -182,26 +184,18 @@ func (m *routingMenu) initialBuild() {
 	m.infoSeparator.Disable()
 
 	m.noneSubmenu = m.root.AddSubMenuItemCheckbox(m.cfg.noneLabel, "", false)
-	go func() {
-		for range m.noneSubmenu.ClickedCh {
-			m.cfg.disable()
-			m.refresh()
-		}
-	}()
+	m.onClick(m.noneSubmenu, func() error {
+		m.cfg.disable()
+		return nil
+	})
 
 	if m.cfg.serveLabel != "" {
 		m.serveSeparator = m.root.AddSubMenuItem("_______________", "")
 		m.serveSeparator.Disable()
 		m.serveSubmenu = m.root.AddSubMenuItemCheckbox(m.cfg.serveLabel, "", false)
-		go func() {
-			for range m.serveSubmenu.ClickedCh {
-				next := !m.cfg.serveCurrent()
-				if err := m.cfg.serveSet(next); err != nil {
-					handleErrorWithDialog(err)
-				}
-				m.refresh()
-			}
-		}()
+		m.onClick(m.serveSubmenu, func() error {
+			return m.cfg.serveSet(!m.cfg.serveCurrent())
+		})
 	}
 
 	m.peersSeparator = m.root.AddSubMenuItem("_______________", "")
@@ -211,77 +205,72 @@ func (m *routingMenu) initialBuild() {
 	m.emptySubmenu.Disable()
 }
 
-// peerClickLoop is spawned once per slot. The slot index is fixed for the
-// lifetime of the goroutine; the peer that the slot represents is resolved
-// on each click via slotPeers[idx] under m.mu.
-func (m *routingMenu) peerClickLoop(idx int, slot *systray.MenuItem) {
-	for range slot.ClickedCh {
-		m.mu.Lock()
-		p := m.slotPeers[idx]
-		m.mu.Unlock()
-		if p.PeerID == "" {
-			// Slot is hidden — shouldn't happen since libdbusmenu shouldn't
-			// dispatch clicks to hidden items, but guard anyway.
-			continue
+func (m *routingMenu) onClick(item *systray.MenuItem, action func() error) {
+	m.tray.onClick(item, func() {
+		m.tray.serverMu.RLock()
+		if m.tray.app == nil {
+			m.tray.serverMu.RUnlock()
+			return
 		}
-		if err := m.cfg.selectPeer(p.PeerID); err != nil {
-			handleErrorWithDialog(err)
+		err := action()
+		m.tray.serverMu.RUnlock()
+		if err != nil {
+			go handleErrorWithDialog(err)
 		}
 		m.refresh()
-	}
+	})
 }
 
-// refreshInfoRows updates the three "Public IP / Ping / Via relay" rows from
-// the live p2p layer. The whole section is hidden when no peer is selected;
-// when a peer is selected the rows are always visible (with "—" placeholders
-// for fields that aren't yet populated) so the user can see that the section
-// exists and that data is coming.
-func (m *routingMenu) refreshInfoRows(enabled bool, selectedPeerID string) {
-	hideAll := func() {
+type routingInfo struct {
+	publicIP, ping, relay string
+}
+
+func (m *routingMenu) readInfo(enabled bool, selectedPeerID string) routingInfo {
+	if !enabled || selectedPeerID == "" {
+		return routingInfo{}
+	}
+	pid, err := peer.Decode(selectedPeerID)
+	if err != nil {
+		return routingInfo{}
+	}
+
+	p2p := m.tray.app.P2p
+	info := routingInfo{publicIP: p2p.PeerPublicIP(pid)}
+	if info.publicIP == "" {
+		info.publicIP = "unknown"
+	}
+	if !p2p.IsConnected(pid) {
+		info.ping = "Status: disconnected"
+		return info
+	}
+	info.ping = "Ping: —"
+	if ping := p2p.GetPeerLatency(pid); ping > 0 {
+		info.ping = fmt.Sprintf("Ping: %d ms", ping.Milliseconds())
+	}
+	info.relay = "Via relay: no"
+	if !p2p.HasDirectConnection(pid) {
+		info.relay = "Via relay: yes"
+	}
+	return info
+}
+
+func (m *routingMenu) refreshInfoRows(info routingInfo) {
+	if info.publicIP == "" {
 		m.infoIPSubmenu.Hide()
 		m.infoPingSubmenu.Hide()
 		m.infoRelaySubmenu.Hide()
 		m.infoSeparator.Hide()
-	}
-
-	if !enabled || selectedPeerID == "" {
-		hideAll()
 		return
 	}
-	pid, err := peer.Decode(selectedPeerID)
-	if err != nil {
-		hideAll()
-		return
-	}
-
-	publicIP := m.tray.app.P2p.PeerPublicIP(pid)
-	if publicIP == "" {
-		publicIP = "unknown"
-	}
-	m.infoIPSubmenu.SetTitle("Public IP: " + publicIP)
+	m.infoIPSubmenu.SetTitle("Public IP: " + info.publicIP)
 	m.infoIPSubmenu.Show()
-
-	if m.tray.app.P2p.IsConnected(pid) {
-		ping := m.tray.app.P2p.GetPeerLatency(pid)
-		var pingStr string
-		if ping > 0 {
-			pingStr = fmt.Sprintf("%d ms", ping.Milliseconds())
-		} else {
-			pingStr = "—"
-		}
-		m.infoPingSubmenu.SetTitle("Ping: " + pingStr)
-		m.infoPingSubmenu.Show()
-
-		via := "no"
-		if !m.tray.app.P2p.HasDirectConnection(pid) {
-			via = "yes"
-		}
-		m.infoRelaySubmenu.SetTitle("Via relay: " + via)
-		m.infoRelaySubmenu.Show()
-	} else {
-		m.infoPingSubmenu.SetTitle("Status: disconnected")
-		m.infoPingSubmenu.Show()
+	m.infoPingSubmenu.SetTitle(info.ping)
+	m.infoPingSubmenu.Show()
+	if info.relay == "" {
 		m.infoRelaySubmenu.Hide()
+	} else {
+		m.infoRelaySubmenu.SetTitle(info.relay)
+		m.infoRelaySubmenu.Show()
 	}
 	m.infoSeparator.Show()
 }

@@ -33,15 +33,8 @@ func main() {
 
 	initOSSpecificHacks()
 
-	t := &Tray{}
+	t := newTray()
 	systray.Run(t.onReady, t.onExit)
-}
-
-func (t *Tray) getConfig() (*config.Config, error) {
-	if t.app != nil {
-		return t.app.Conf, nil
-	}
-	return config.LoadConfigReadOnly(appType)
 }
 
 func (t *Tray) onReady() {
@@ -50,126 +43,179 @@ func (t *Tray) onReady() {
 	go func() {
 		sig := <-quitCh
 		logger.Infof("received exit signal '%s'", sig)
-		systray.Quit()
+		go t.quit()
 
 		sig = <-quitCh
 		logger.Fatalf("duplicate exit signal %s: terminating", sig)
 	}()
 
+	// Linux waits for onReady to return before serving GetLayout.
 	t.initTray()
-
-	err := t.InitServer()
-	handleErrorWithDialog(err)
-
-	conf, err := t.getConfig()
-	if err != nil {
-		logger.Errorf("init awl tray: load config %v", err)
+	t.changeServer(true)
+	if t.ctx.Err() != nil {
 		return
 	}
-	if conf.Update.TrayAutoCheckEnabled {
-		go func() {
-			if config.IsDevVersion() {
-				logger.Info("updates auto check is disabled for dev version")
-				return
-			}
-			interval, err := time.ParseDuration(conf.Update.TrayAutoCheckInterval)
-			if err != nil {
-				logger.Errorf("update auto check: interval parse: %v", err)
-				return
-			}
-			ticker := time.NewTicker(interval)
-			defer ticker.Stop()
-			t.checkForUpdatesWithDesktopNotification()
-			for range ticker.C {
-				t.checkForUpdatesWithDesktopNotification()
-			}
-		}()
-	}
+	go t.autoCheckUpdates()
+	go t.run()
+}
+
+func (t *Tray) quit() {
+	t.shutdown()
+	systray.Quit()
 }
 
 func (t *Tray) onExit() {
-	// Close can hang, for example on the iptables lock. Don't keep the app
-	// running forever because of it.
-	timer := time.AfterFunc(15*time.Second, func() {
-		logger.Fatal("exit timeout reached: terminating")
-	})
-	t.StopServer()
-	timer.Stop()
+	t.shutdown()
 	_ = embeds.RemoveIconIfNeeded()
 }
 
-func (t *Tray) InitServer() (err error) {
+func (t *Tray) shutdown() {
+	t.cancel()
+	// Close can hang, for example on the iptables lock.
+	timer := time.AfterFunc(15*time.Second, func() {
+		logger.Fatal("exit timeout reached: terminating")
+	})
+	defer timer.Stop()
+
+	// On macOS onExit runs on the main thread. A menu setter may be
+	// waiting for that thread, so wait only for work using the server.
+	t.serverMu.Lock()
+	defer t.serverMu.Unlock()
+	t.stopServer()
+}
+
+// The pointer identifies the server a command belongs to. Hold serverMu
+// while using its services. The config has its own lock.
+func (t *Tray) currentServer() *awl.Application {
+	t.serverMu.RLock()
+	defer t.serverMu.RUnlock()
+	return t.app
+}
+
+func (t *Tray) changeServer(start bool) {
+	// An outstanding update check owns its menu item until it finishes.
+	checking := t.updateMenu.Disabled()
+	t.disableServerActions()
+	err := t.replaceServer(start)
+	if t.ctx.Err() != nil {
+		return
+	}
+	if !checking {
+		t.updateMenu.Enable()
+	}
+	t.showServerStatus()
+	if err != nil {
+		go handleErrorWithDialog(err)
+	}
+}
+
+// Only the menu loop starts servers. System exit can stop one directly,
+// so never call systray while holding serverMu.
+func (t *Tray) replaceServer(start bool) error {
+	t.serverMu.Lock()
+	defer t.serverMu.Unlock()
+
+	t.peerChanged = nil
+	t.stopServer()
+	if !start || t.ctx.Err() != nil {
+		return nil
+	}
+	app, err := startServer(t.initApp)
+	if err != nil {
+		return err
+	}
+	if t.ctx.Err() != nil {
+		closeServer(app)
+		return nil
+	}
+
+	ctx, cancel := context.WithCancel(app.Ctx())
+	t.unsubscribe = cancel
+	t.peerChanged = subscribeToConnections(ctx, app)
+	subscribeToNotifications(ctx, app)
+	t.app = app
+	return nil
+}
+
+// Caller holds serverMu.
+func (t *Tray) stopServer() {
+	if t.unsubscribe != nil {
+		t.unsubscribe()
+		t.unsubscribe = nil
+	}
+	old := t.app
+	t.app = nil
+	closeServer(old)
+}
+
+func startServer(init func(*awl.Application) error) (_ *awl.Application, err error) {
+	app := awl.New()
 	defer func() {
-		recovered := recover()
-		if recovered != nil {
+		if recovered := recover(); recovered != nil {
 			err = fmt.Errorf("recovered panic from starting app: %v", recovered)
 		}
-		if err != nil && t.app != nil {
-			t.app.Close()
-			t.app = nil
+		if err != nil {
+			closeServer(app)
 		}
 	}()
-	t.app = awl.New()
-	t.app.SetupLoggerAndConfig(appType)
+	if err := init(app); err != nil {
+		return nil, err
+	}
+	return app, nil
+}
 
-	err = func() error {
+func initServer(app *awl.Application) error {
+	app.SetupLoggerAndConfig(appType)
+	err := func() error {
 		release, err := embeds.PrepareWintun()
 		if err != nil {
 			return err
 		}
 		defer release()
-		return t.app.Init(context.Background(), nil)
+		return app.Init(context.Background(), nil)
 	}()
 	if err != nil {
 		return fmt.Errorf("failed to start server: %w", err)
 	}
-	t.app.Api.SetupFrontend(awl.FrontendStatic())
-
-	// Peers counter updater
-	t.app.P2p.SubscribeConnectionEvents(
-		func(_ network.Network, conn network.Conn) {
-			peerID := conn.RemotePeer().String()
-			t.refreshPeersCounterOnPeersConnectionChanged(&peerID)
-
-			if _, known := t.app.Conf.GetPeer(peerID); known {
-				t.proxyRouting.refresh()
-				t.gatewayRouting.refresh()
-			}
-		},
-		func(_ network.Network, conn network.Conn) {
-			peerID := conn.RemotePeer().String()
-			t.refreshPeersCounterOnPeersConnectionChanged(&peerID)
-
-			if _, known := t.app.Conf.GetPeer(peerID); known {
-				t.proxyRouting.refresh()
-				t.gatewayRouting.refresh()
-			}
-		},
-	)
-
-	subscribeToNotifications(t.app)
-	t.refreshMenusOnStartedServer()
-	t.refreshPeersCounterOnPeersConnectionChanged(nil)
-
+	app.Api.SetupFrontend(awl.FrontendStatic())
 	return nil
 }
 
-func (t *Tray) StopServer() {
+func closeServer(app *awl.Application) {
+	if app == nil || app.Conf == nil {
+		return
+	}
 	defer func() {
-		recovered := recover()
-		if recovered != nil {
+		if recovered := recover(); recovered != nil {
 			logger.Errorf("recovered panic from closing app: %v", recovered)
 		}
 	}()
-	defer t.refreshMenusOnStoppedServer()
-	if t.app != nil {
-		t.app.Close()
-	}
-	t.app = nil
+	app.Close()
 }
 
-func subscribeToNotifications(app *awl.Application) {
-	awlevent.WrapSubscriptionToCallback(app.Ctx(), func(evt interface{}) {
+// Each server has its own channel. Close can synchronously notify libp2p
+// subscribers, so callbacks must never wait for the menu or shutdown.
+func subscribeToConnections(ctx context.Context, app *awl.Application) <-chan struct{} {
+	changed := make(chan struct{}, 1)
+	conf := app.Conf
+	notify := func(_ network.Network, conn network.Conn) {
+		if ctx.Err() != nil {
+			return
+		}
+		if _, known := conf.GetPeer(conn.RemotePeer().String()); !known {
+			return
+		}
+		select {
+		case changed <- struct{}{}:
+		default:
+		}
+	}
+	app.P2p.SubscribeConnectionEvents(notify, notify)
+	return changed
+}
+
+func subscribeToNotifications(ctx context.Context, app *awl.Application) {
+	awlevent.WrapSubscriptionToCallback(ctx, func(evt interface{}) {
 		authRequest := evt.(awlevent.ReceivedAuthRequest)
 		title := "Anywherelan: incoming friend request"
 		if authRequest.Name != "" {
@@ -183,10 +229,11 @@ func subscribeToNotifications(app *awl.Application) {
 
 	// VPN gateway reachability: notify the user when the connection to their
 	// selected VPN gateway peer goes up or down.
-	awlevent.WrapSubscriptionToCallback(app.Ctx(), func(evt interface{}) {
+	conf := app.Conf
+	awlevent.WrapSubscriptionToCallback(ctx, func(evt interface{}) {
 		change := evt.(awlevent.VPNGatewayConnectivityChanged)
 		peerName := change.PeerID
-		if kp, ok := app.Conf.GetPeer(change.PeerID); ok {
+		if kp, ok := conf.GetPeer(change.PeerID); ok {
 			peerName = kp.DisplayName()
 		}
 		var title, body string
@@ -204,13 +251,13 @@ func subscribeToNotifications(app *awl.Application) {
 	}, app.Eventbus, new(awlevent.VPNGatewayConnectivityChanged))
 }
 
-func openWebGUI(a *awl.Application) error {
+func openWebGUI(address string) error {
 	adminURL := "http://" + config.AdminHttpServerDomainName + "." + awldns.LocalDomain
 	if checkURL(adminURL) {
 		return openURL(adminURL)
 	}
 
-	return openURL("http://" + a.Api.Address())
+	return openURL("http://" + address)
 }
 
 func checkURL(url string) bool {
