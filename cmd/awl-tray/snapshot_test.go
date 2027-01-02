@@ -160,7 +160,45 @@ func TestPingChanges(t *testing.T) {
 		}
 	}
 	offline := routingState{selectedID: peerA}.withPingThreshold(shown)
-	if offline.info.pingLabel() != "Status: disconnected" || shown.withPingThreshold(offline).info != shown.info {
+	if offline.info.pingLabel() != "" || shown.withPingThreshold(offline).info != shown.info {
 		t.Fatal("reconnecting should show the new reading immediately")
+	}
+}
+
+func TestRoutingTitles(t *testing.T) {
+	proxy := routingMenu{}
+	gateway := routingMenu{isGateway: true}
+	s := routingState{listenAddress: "127.0.0.1:1066"}
+	if proxy.title(s) != "SOCKS5 proxy • None" || gateway.title(s) != "VPN Gateway • Off" {
+		t.Fatal("expected distinct labels for the listener without a peer and the disabled gateway")
+	}
+
+	s.selectedID = peerB
+	s.peers = []routingPeer{newRoutingPeer(peerA, "A", true), newRoutingPeer(peerB, "Домашний сервер 2", false)}
+	if got := gateway.title(s); got != "VPN Gateway • Домашний серве… (offline)" {
+		t.Fatalf("long offline name: %q", got)
+	}
+	if s.peers[1].label() != "Домашний сервер 2 (offline)" {
+		t.Fatal("shortening the title changed the peer row")
+	}
+	s.peers[1] = routingPeer{PeerID: peerB, Name: "NAS & Studio", Status: "access revoked"}
+	if got := gateway.title(s); got != "VPN Gateway • NAS & Studio (access revoked)" {
+		t.Fatalf("unavailable gateway: %q", got)
+	}
+	s.listenAddress = ""
+	if got := proxy.title(s); got != "SOCKS5 proxy • Stopped" {
+		t.Fatalf("stopped listener with a saved selection: %q", got)
+	}
+}
+
+func TestPingLabel(t *testing.T) {
+	info := routingInfo{connected: true}
+	if got := info.pingLabel(); got != "Ping: — • direct" {
+		t.Fatalf("no reading yet: %q", got)
+	}
+	info.ping = 31 * time.Millisecond
+	info.viaRelay = true
+	if got := info.pingLabel(); got != "Ping: 31 ms • via relay" {
+		t.Fatalf("relayed connection: %q", got)
 	}
 }

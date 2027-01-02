@@ -5,6 +5,7 @@ import (
 	"context"
 	"image"
 	"runtime"
+	"strings"
 
 	"fyne.io/systray"
 	ico "github.com/Kodeworks/golang-image-ico"
@@ -24,6 +25,7 @@ type Tray struct {
 	menuChanged <-chan struct{}
 
 	installing bool
+	tooltip    string
 
 	statusMenu      *systray.MenuItem
 	openBrowserMenu *systray.MenuItem
@@ -132,41 +134,37 @@ func getIcon() []byte {
 func (t *Tray) initTray() {
 	systray.SetIcon(getIcon())
 	systray.SetTitle("Anywherelan")
-	systray.SetTooltip("Anywherelan")
+	t.setTooltip("Anywherelan")
 
 	t.statusMenu = systray.AddMenuItem("", "")
 	t.statusMenu.Disable()
-
-	t.peers.count.item = systray.AddMenuItem("", "")
-	t.peers.count.item.Disable()
 
 	t.openBrowserMenu = systray.AddMenuItem("Open Web UI", "")
 	t.onClick(t.openBrowserMenu, t.onClickOpenWebUI)
 	systray.AddSeparator()
 
-	t.peers.root = systray.AddMenuItem("Peers", "")
-	t.onClick(t.peers.root, t.refresh)
+	t.peers = newPeersMenu()
+	t.onClick(t.peers.root.item, t.refresh)
+	t.onClick(t.peers.openWebUI.item, t.onClickOpenWebUI)
 
 	t.proxy = &routingMenu{
-		root:       systray.AddMenuItem("Proxy", ""),
-		noneLabel:  "None (no proxy)",
-		emptyLabel: `No proxies available — set "Allow as exit node" on a remote device`,
-		bindPeer:   t.bindProxy,
+		root:     newMenuRoot(proxyTitle),
+		bindPeer: t.bindProxy,
 	}
-	t.onClick(t.proxy.root, t.refresh)
+	t.onClick(t.proxy.root.item, t.refresh)
 
 	if service.VPNGatewayClientSupported() == nil {
 		t.gateway = &routingMenu{
-			root:       systray.AddMenuItem("VPN Gateway", ""),
-			noneLabel:  "None (disabled)",
-			emptyLabel: `No VPN gateways available — set "Allow as exit node" on a remote device`,
-			bindPeer:   t.bindGateway,
+			root:      newMenuRoot(gatewayTitle),
+			isGateway: true,
+			bindPeer:  t.bindGateway,
 		}
 		if service.VPNGatewayServerSupported() == nil {
 			t.gateway.bindServe = t.bindServe
 		}
-		t.onClick(t.gateway.root, t.refresh)
+		t.onClick(t.gateway.root.item, t.refresh)
 	}
+	systray.AddSeparator()
 
 	t.startStopMenu = systray.AddMenuItem("", "")
 	t.onClick(t.startStopMenu, func() {
@@ -221,29 +219,34 @@ func (t *Tray) disableServerActions() {
 	t.editConfigMenu.Disable()
 	t.updateMenu.Disable()
 	t.openBrowserMenu.Disable()
-	t.peers.root.Disable()
-	t.proxy.root.Disable()
+	t.peers.root.item.Disable()
+	t.proxy.root.item.Disable()
 	if t.gateway != nil {
-		t.gateway.root.Disable()
+		t.gateway.root.item.Disable()
 	}
 }
 
 func (t *Tray) showServerStatus() {
 	t.editConfigMenu.Enable()
 	if t.server.current() == nil {
-		t.statusMenu.SetTitle("Status: stopped")
-		t.peers.setCount(0)
+		t.statusMenu.SetTitle("Server stopped")
+		t.setTooltip("Anywherelan • Server stopped")
+		t.peers.root.setTitle("Peers")
+		t.proxy.root.setTitle(proxyTitle)
+		if t.gateway != nil {
+			t.gateway.root.setTitle(gatewayTitle)
+		}
 		t.startStopMenu.SetTitle("Start server")
 		t.startStopMenu.Enable()
 		return
 	}
 	t.refresh()
-	t.statusMenu.SetTitle("Status: running")
+	t.statusMenu.SetTitle("Server running")
 	t.openBrowserMenu.Enable()
-	t.peers.root.Enable()
-	t.proxy.root.Enable()
+	t.peers.root.item.Enable()
+	t.proxy.root.item.Enable()
 	if t.gateway != nil {
-		t.gateway.root.Enable()
+		t.gateway.root.item.Enable()
 	}
 	t.startStopMenu.SetTitle("Stop server")
 	t.startStopMenu.Enable()
@@ -259,8 +262,20 @@ func (t *Tray) refresh() {
 	}
 	t.peers.refresh(state.online, state.offline)
 	t.proxy.refresh(state.proxy)
+	tooltip := "Anywherelan • Server running"
 	if t.gateway != nil {
 		t.gateway.refresh(state.gateway)
+		if state.gateway.selectedID != "" {
+			tooltip += "\n" + t.gateway.root.title
+		}
+	}
+	t.setTooltip(tooltip)
+}
+
+func (t *Tray) setTooltip(title string) {
+	if t.tooltip != title {
+		systray.SetTooltip(title)
+		t.tooltip = title
 	}
 }
 
@@ -299,9 +314,27 @@ type menuRow struct {
 	hidden bool
 }
 
+func newMenuRoot(title string) menuRow {
+	return menuRow{item: systray.AddMenuItem(title, ""), title: title}
+}
+
+func addInfoRow(parent *systray.MenuItem, title string) menuRow {
+	item := parent.AddSubMenuItem(menuTitle(title), "")
+	item.Disable()
+	return menuRow{item: item, title: title}
+}
+
+// Windows interprets a single ampersand as a keyboard mnemonic.
+func menuTitle(title string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ReplaceAll(title, "&", "&&")
+	}
+	return title
+}
+
 func (r *menuRow) setTitle(title string) {
 	if r.title != title {
-		r.item.SetTitle(title)
+		r.item.SetTitle(menuTitle(title))
 		r.title = title
 	}
 }

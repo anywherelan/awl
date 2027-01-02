@@ -21,6 +21,7 @@ func (t *Tray) onClickOpenWebUI() {
 	go func() {
 		if err := openWebGUI(address); err != nil {
 			logger.Errorf("failed to open web ui: %v", err)
+			showErrorDialog("Anywherelan", fmt.Sprintf("Could not open the web UI: %v\n\nOpen http://%s in your browser.", err, address))
 		}
 	}()
 }
@@ -64,7 +65,7 @@ func (t *Tray) onClickEditRawConfig() {
 	}
 	t.editConfigMenu.Disable()
 	go func() {
-		ok := showQuestionDialog("Anywherelan", "Server is currently running.\nYou need to stop the server before editing the config,\notherwise your changes will be overwritten.\n\nStop the server now?", "Stop server")
+		ok := showQuestionDialog("Anywherelan", "Stop the server before editing the config so it won't overwrite your changes.\n\nAfter saving, choose Start server in the tray menu.\n\nStop the server now?", "Stop server")
 		t.postAction(app, func() { t.confirmEditConfig(ok) })
 	}()
 }

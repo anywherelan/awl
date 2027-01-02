@@ -174,7 +174,10 @@ func (s *server) snapshot() (traySnapshot, bool) {
 	if s.app == nil {
 		return traySnapshot{}, false
 	}
-	return buildTraySnapshot(s.app.Conf, s.app.P2p), true
+	state := buildTraySnapshot(s.app.Conf, s.app.P2p)
+	state.proxy.listenAddress = s.app.SOCKS5.ListenAddress()
+	state.gateway.vpnDisabled = s.app.Tunnel == nil
+	return state, true
 }
 
 func (s *server) selectProxy(id string) error {
