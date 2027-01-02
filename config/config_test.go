@@ -297,8 +297,8 @@ func TestDNSNamesMappingOwnNames(t *testing.T) {
 
 // TestSetDefaultsFixesDomainNames: loading a config gives every peer a
 // normalized domain name that no other peer has as a domain name or a peer ID,
-// and that is not reserved. Of two peers with one name, the one added first
-// keeps it.
+// and that is not reserved, as our own peer ID is. Of two peers with one name,
+// the one added first keeps it.
 func TestSetDefaultsFixesDomainNames(t *testing.T) {
 	added := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	peers := []KnownPeer{
@@ -310,8 +310,13 @@ func TestSetDefaultsFixesDomainNames(t *testing.T) {
 		{PeerID: "peer-compound", DomainName: "laptop.home", CreatedAt: added},
 		{PeerID: "peer-compound-dup", DomainName: "Laptop.Home", CreatedAt: added.Add(time.Hour)},
 		{PeerID: "peer-other-id", DomainName: "peer-nas", CreatedAt: added},
+		{PeerID: "peer-own-id", DomainName: "own-id", CreatedAt: added},
 	}
-	conf := &Config{dataDir: t.TempDir(), KnownPeers: make(map[string]KnownPeer)}
+	conf := &Config{
+		dataDir:    t.TempDir(),
+		P2pNode:    P2pNodeConfig{PeerID: "Own-ID"},
+		KnownPeers: make(map[string]KnownPeer),
+	}
 	for _, kPeer := range peers {
 		conf.KnownPeers[kPeer.PeerID] = kPeer
 	}
@@ -330,6 +335,7 @@ func TestSetDefaultsFixesDomainNames(t *testing.T) {
 		"peer-compound":     "laptop.home",
 		"peer-compound-dup": "laptop_0.home",
 		"peer-other-id":     "peer-nas_0",
+		"peer-own-id":       "own-id_0",
 	}, got)
 }
 
@@ -350,22 +356,27 @@ func TestSetDefaultsUpdateCheckInterval(t *testing.T) {
 }
 
 func TestUniqDomainName(t *testing.T) {
-	conf := &Config{KnownPeers: map[string]KnownPeer{
-		"peer-nas":      {PeerID: "peer-nas", DomainName: "nas"},
-		"peer-laptop":   {PeerID: "peer-laptop", DomainName: "laptop.home"},
-		"Peer-Upper-ID": {PeerID: "Peer-Upper-ID", DomainName: "upper"},
-	}}
+	conf := &Config{
+		P2pNode: P2pNodeConfig{PeerID: "Own-ID"},
+		KnownPeers: map[string]KnownPeer{
+			"peer-nas":      {PeerID: "peer-nas", DomainName: "nas"},
+			"peer-laptop":   {PeerID: "peer-laptop", DomainName: "laptop.home"},
+			"Peer-Upper-ID": {PeerID: "Peer-Upper-ID", DomainName: "upper"},
+		},
+	}
 
 	assert.True(t, conf.IsUniqDomainNameUnlocked("peer-nas", "nas"), "its own name")
 	assert.True(t, conf.IsUniqDomainNameUnlocked("peer-new", "laptop"))
 	assert.False(t, conf.IsUniqDomainNameUnlocked("peer-new", "nas"))
 	assert.False(t, conf.IsUniqDomainNameUnlocked("peer-new", "laptop.home"))
 	assert.False(t, conf.IsUniqDomainNameUnlocked("peer-new", "peer-upper-id"), "a peer ID, served as a name")
+	assert.False(t, conf.IsUniqDomainNameUnlocked("peer-new", "own-id"), "our own peer ID")
 	assert.False(t, conf.IsUniqDomainNameUnlocked("peer-new", AdminHttpServerDomainName))
 
 	assert.Equal(t, "nas_0", conf.GenUniqDomainNameUnlocked("peer-new", "NAS"))
 	assert.Equal(t, "laptop_0.home", conf.GenUniqDomainNameUnlocked("peer-new", "Laptop.Home"))
 	assert.Equal(t, "peer-upper-id_0", conf.GenUniqDomainNameUnlocked("peer-new", "Peer-Upper-ID"))
+	assert.Equal(t, "own-id_0", conf.GenUniqDomainNameUnlocked("peer-new", "Own-ID"))
 	assert.Equal(t, "admin_0", conf.GenUniqDomainNameUnlocked("peer-new", "Admin"))
 	assert.Equal(t, "ноутбук", conf.GenUniqDomainNameUnlocked("peer-new", "Ноутбук"))
 }

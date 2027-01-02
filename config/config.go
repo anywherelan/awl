@@ -294,8 +294,8 @@ func (c *Config) IsUniqPeerAliasUnlocked(excludePeerID, alias string) bool {
 
 // IsUniqDomainNameUnlocked reports whether domain is free for peerID: it is not
 // the domain name or the peer ID of another peer, both of which awl DNS
-// serves, and it is not reserved. domain must be normalized, see
-// awldns.IsValidDomainName.
+// serves, and it is not reserved, see reservedDomainNamesUnlocked. domain must
+// be normalized, see awldns.IsValidDomainName.
 func (c *Config) IsUniqDomainNameUnlocked(peerID, domain string) bool {
 	_, taken := c.takenDomainNamesUnlocked(peerID)[domain]
 	return !taken
@@ -308,7 +308,7 @@ func (c *Config) GenUniqDomainNameUnlocked(peerID, name string) string {
 }
 
 func (c *Config) takenDomainNamesUnlocked(excludePeerID string) map[string]struct{} {
-	taken := reservedDomainNames()
+	taken := c.reservedDomainNamesUnlocked()
 	for id, kPeer := range c.KnownPeers {
 		if id == excludePeerID {
 			continue
@@ -319,8 +319,14 @@ func (c *Config) takenDomainNamesUnlocked(excludePeerID string) map[string]struc
 	return taken
 }
 
-func reservedDomainNames() map[string]struct{} {
-	return map[string]struct{}{AdminHttpServerDomainName: {}}
+// reservedDomainNamesUnlocked returns the names that no peer can have as its
+// domain name: the admin server and our own peer ID.
+func (c *Config) reservedDomainNamesUnlocked() map[string]struct{} {
+	reserved := map[string]struct{}{AdminHttpServerDomainName: {}}
+	if c.P2pNode.PeerID != "" {
+		reserved[strings.ToLower(c.P2pNode.PeerID)] = struct{}{}
+	}
+	return reserved
 }
 
 // genUniqDomainName makes a normalized domain name out of name that is not in

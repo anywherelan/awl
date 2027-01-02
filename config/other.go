@@ -378,7 +378,7 @@ func (c *Config) fixDomainNames() {
 	peers := slices.SortedFunc(maps.Values(c.KnownPeers), func(a, b KnownPeer) int {
 		return cmp.Or(a.CreatedAt.Compare(b.CreatedAt), strings.Compare(a.PeerID, b.PeerID))
 	})
-	taken := reservedDomainNames()
+	taken := c.reservedDomainNamesUnlocked()
 	for _, kPeer := range peers {
 		taken[strings.ToLower(kPeer.PeerID)] = struct{}{}
 	}
