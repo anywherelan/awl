@@ -21,7 +21,7 @@ type Tray struct {
 	commands chan func()
 
 	server      server
-	peerChanged <-chan struct{}
+	menuChanged <-chan struct{}
 
 	installing bool
 
@@ -58,7 +58,7 @@ func (t *Tray) run() {
 			if t.ctx.Err() == nil {
 				command()
 			}
-		case <-t.peerChanged:
+		case <-t.menuChanged:
 			t.refresh()
 		case <-systray.TrayOpenedCh:
 			t.refresh()
@@ -137,8 +137,8 @@ func (t *Tray) initTray() {
 	t.statusMenu = systray.AddMenuItem("", "")
 	t.statusMenu.Disable()
 
-	t.peers.count = systray.AddMenuItem("", "")
-	t.peers.count.Disable()
+	t.peers.count.item = systray.AddMenuItem("", "")
+	t.peers.count.item.Disable()
 
 	t.openBrowserMenu = systray.AddMenuItem("Open Web UI", "")
 	t.onClick(t.openBrowserMenu, t.onClickOpenWebUI)
@@ -153,7 +153,7 @@ func (t *Tray) initTray() {
 		emptyLabel: `No proxies available — set "Allow as exit node" on a remote device`,
 		bindPeer:   t.bindProxy,
 	}
-	t.onClick(t.proxy.root, t.refreshProxy)
+	t.onClick(t.proxy.root, t.refresh)
 
 	if service.VPNGatewayClientSupported() == nil {
 		t.gateway = &routingMenu{
@@ -165,7 +165,7 @@ func (t *Tray) initTray() {
 		if service.VPNGatewayServerSupported() == nil {
 			t.gateway.bindServe = t.bindServe
 		}
-		t.onClick(t.gateway.root, t.refreshGateway)
+		t.onClick(t.gateway.root, t.refresh)
 	}
 
 	t.startStopMenu = systray.AddMenuItem("", "")
@@ -202,7 +202,7 @@ func (t *Tray) changeServer(start bool) {
 	checking := t.updateMenu.Disabled()
 	t.disableServerActions()
 	changed, err := t.server.replace(t.ctx, start)
-	t.peerChanged = changed
+	t.menuChanged = changed
 	if t.ctx.Err() != nil {
 		return
 	}
@@ -253,53 +253,72 @@ func (t *Tray) showServerStatus() {
 // TrayOpenedCh can miss an opening while the loop is busy. Keep all
 // three menus up to date on connection changes as well.
 func (t *Tray) refresh() {
-	online, offline, ok := t.server.peers()
+	state, ok := t.server.snapshot()
 	if !ok {
 		return
 	}
-	t.peers.refresh(online, offline)
-	t.refreshProxy()
-	t.refreshGateway()
-}
-
-func (t *Tray) refreshProxy() {
-	if state, ok := t.server.proxyState(); ok {
-		t.proxy.refresh(state)
-	}
-}
-
-func (t *Tray) refreshGateway() {
-	if t.gateway == nil {
-		return
-	}
-	if state, ok := t.server.gatewayState(); ok {
-		t.gateway.refresh(state)
+	t.peers.refresh(state.online, state.offline)
+	t.proxy.refresh(state.proxy)
+	if t.gateway != nil {
+		t.gateway.refresh(state.gateway)
 	}
 }
 
 func (t *Tray) bindProxy(item *systray.MenuItem, id string) {
 	t.onClick(item, func() {
-		if err := t.server.selectProxy(id); err != nil {
-			go handleErrorWithDialog(err)
-		}
-		t.refreshProxy()
+		t.handleRoutingResult(t.server.selectProxy(id))
 	})
 }
 
 func (t *Tray) bindGateway(item *systray.MenuItem, id string) {
 	t.onClick(item, func() {
-		if err := t.server.selectGateway(id); err != nil {
-			go handleErrorWithDialog(err)
-		}
-		t.refreshGateway()
+		t.handleRoutingResult(t.server.selectGateway(id))
 	})
 }
 
 func (t *Tray) bindServe(item *systray.MenuItem) {
 	t.onClick(item, func() {
-		if err := t.server.setServing(!item.Checked()); err != nil {
-			go handleErrorWithDialog(err)
-		}
-		t.refreshGateway()
+		t.handleRoutingResult(t.server.setServing(!item.Checked()))
 	})
+}
+
+// Successful changes reach the menu through RoutingChanged. A failed
+// selection can mean the displayed peer has already lost permission.
+func (t *Tray) handleRoutingResult(err error) {
+	if err != nil {
+		go handleErrorWithDialog(err)
+		t.refresh()
+	}
+}
+
+// systray exposes Checked and Disabled, but has no getters for title or
+// visibility. Remember those two properties to avoid redundant native writes.
+type menuRow struct {
+	item   *systray.MenuItem
+	title  string
+	hidden bool
+}
+
+func (r *menuRow) setTitle(title string) {
+	if r.title != title {
+		r.item.SetTitle(title)
+		r.title = title
+	}
+}
+
+func (r *menuRow) setVisible(visible bool) {
+	if visible && r.hidden {
+		r.item.Show()
+	} else if !visible && !r.hidden {
+		r.item.Hide()
+	}
+	r.hidden = !visible
+}
+
+func setEnabled(item *systray.MenuItem, enabled bool) {
+	if enabled && item.Disabled() {
+		item.Enable()
+	} else if !enabled && !item.Disabled() {
+		item.Disable()
+	}
 }

@@ -128,19 +128,21 @@ func (s *SOCKS5) ListAvailableProxies() []entity.AvailableProxy {
 // An empty ID clears the selection.
 func (s *SOCKS5) SetProxyPeerID(peerID string) error {
 	s.conf.Lock()
-	defer s.conf.Unlock()
-
 	if peerID != "" {
 		peer, ok := s.conf.GetPeerUnlocked(peerID)
 		if !ok {
+			s.conf.Unlock()
 			return ErrUnknownPeer
 		}
 		if !peer.AllowedUsingAsExitNode {
+			s.conf.Unlock()
 			return errors.New("peer doesn't allow using as exit node")
 		}
 	}
 	s.conf.SOCKS5.UsingPeerID = peerID
 	s.conf.Save()
+	s.conf.Unlock()
+	s.conf.NotifyRoutingChanged()
 	return nil
 }
 

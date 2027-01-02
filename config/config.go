@@ -47,10 +47,11 @@ var LinuxFilesOwnerUID = os.Geteuid()
 
 type (
 	Config struct {
-		sync.RWMutex `swaggerignore:"true"`
-		dataDir      string
-		emitter      awlevent.Emitter
-		appType      AppType
+		sync.RWMutex     `swaggerignore:"true"`
+		dataDir          string
+		knownPeerEmitter awlevent.Emitter
+		routingEmitter   awlevent.Emitter
+		appType          AppType
 		// netstackDNSIP is the in-subnet IP reserved for the awl DNS server:
 		// broadcast−1 shifted down past taken addresses. Computed once in
 		// setDefaults from the config snapshot (not serialized), fixed for the
@@ -659,18 +660,21 @@ func (c *Config) Export() []byte {
 }
 
 // Close stops the writer goroutine after a final flush and releases the event
-// emitter. It is idempotent and safe on a read-only config, which has neither.
+// emitters. It is idempotent and safe on a read-only config, which has neither.
 //
 // Callers of NewConfig and LoadConfig must call it, otherwise the writer
-// goroutine and the emitter's slot on the event bus outlive the config.
+// goroutine and the emitters' slots on the event bus outlive the config.
 func (c *Config) Close() {
 	c.closeOnce.Do(func() {
 		if c.saveTrigger != nil {
 			close(c.closeCh)
 			<-c.writerDone
 		}
-		if c.emitter != nil {
-			if err := c.emitter.Close(); err != nil {
+		for _, emitter := range []awlevent.Emitter{c.knownPeerEmitter, c.routingEmitter} {
+			if emitter == nil {
+				continue
+			}
+			if err := emitter.Close(); err != nil {
 				logger.Errorf("Close config emitter: %v", err)
 			}
 		}
@@ -749,10 +753,18 @@ func (c *Config) writeNow() {
 // emitKnownPeerChanged announces a change to the known peers.
 func (c *Config) emitKnownPeerChanged() {
 	// The emitter is nil on a read-only config.
-	if c.emitter == nil {
+	if c.knownPeerEmitter == nil {
 		return
 	}
-	_ = c.emitter.Emit(awlevent.KnownPeerChanged{})
+	_ = c.knownPeerEmitter.Emit(awlevent.KnownPeerChanged{})
+}
+
+// NotifyRoutingChanged signals the end of a routing change. Call it after
+// releasing locks, since a slow subscriber can block Emit.
+func (c *Config) NotifyRoutingChanged() {
+	if c.routingEmitter != nil {
+		_ = c.routingEmitter.Emit(awlevent.RoutingChanged{})
+	}
 }
 
 func (c *Config) path() string {

@@ -14,6 +14,10 @@ type Emitter = event.Emitter
 type KnownPeerChanged struct {
 }
 
+// RoutingChanged tells subscribers to reread the SOCKS5 exit node and VPN
+// gateway settings after a routing operation, including a rollback.
+type RoutingChanged struct{}
+
 type ReceivedAuthRequest struct {
 	protocol.AuthPeer
 	PeerID string

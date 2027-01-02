@@ -135,7 +135,8 @@ func TestConfigReadOnlyDoesNotWrite(t *testing.T) {
 
 	conf := NewConfigReadOnly(AppTypeAwl)
 	require.Nil(t, conf.saveTrigger)
-	require.Nil(t, conf.emitter, "a read-only config must not hold an emitter")
+	require.Nil(t, conf.knownPeerEmitter)
+	require.Nil(t, conf.routingEmitter)
 
 	// Save is a no-op rather than a panic: it DPanics, which aborts in dev mode
 	// to surface the misuse but only logs otherwise.

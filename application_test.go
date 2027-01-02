@@ -40,6 +40,7 @@ import (
 
 	"github.com/anywherelan/awl/api"
 	"github.com/anywherelan/awl/awldns"
+	"github.com/anywherelan/awl/awlevent"
 	"github.com/anywherelan/awl/config"
 	"github.com/anywherelan/awl/entity"
 	"github.com/anywherelan/awl/p2p"
@@ -938,6 +939,21 @@ func TestUniquePeerDomainName(t *testing.T) {
 	ts.Equal("ноутбук_0", peer3Config.DomainName)
 }
 
+func watchRoutingChanges(t *testing.T, app *Application) func() {
+	t.Helper()
+	sub, err := app.Eventbus.Subscribe(new(awlevent.RoutingChanged))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sub.Close()) })
+	return func() {
+		t.Helper()
+		select {
+		case <-sub.Out():
+		case <-time.After(5 * time.Second):
+			t.Fatal("missing RoutingChanged event")
+		}
+	}
+}
+
 func TestUpdateUseAsExitNodeConfig(t *testing.T) {
 	ts := NewTestSuite(t)
 
@@ -985,8 +1001,10 @@ func TestUpdateUseAsExitNodeConfig(t *testing.T) {
 	ts.NoError(err)
 	ts.Len(availableProxies, 1)
 
+	waitForChange := watchRoutingChanges(t, peer1.app)
 	err = peer1.api.UpdateProxySettings(peer2.PeerID())
 	ts.NoError(err)
+	waitForChange()
 
 	info, err = peer1.api.PeerInfo()
 	ts.NoError(err)
@@ -1033,6 +1051,7 @@ func TestUpdateUseAsExitNodeConfig(t *testing.T) {
 		return !peer2Config.AllowedUsingAsExitNode && peer2Config.WeAllowUsingAsExitNode
 	}, 15*time.Second, 100*time.Millisecond)
 
+	waitForChange()
 	ts.Empty(peer1.app.SOCKS5.GetProxyPeerID())
 	ts.Error(peer1.app.SOCKS5.SetProxyPeerID(peer2.PeerID()))
 	ts.Empty(peer1.app.SOCKS5.GetProxyPeerID(), "a stale click cannot undo a revocation")

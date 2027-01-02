@@ -36,7 +36,7 @@ type routingState struct {
 	peers      []routingPeer
 	selectedID string
 	serving    bool
-	info       *routingInfo
+	info       routingInfo
 }
 
 type routingInfo struct {
@@ -55,21 +55,19 @@ type routingMenu struct {
 	bindPeer              func(item *systray.MenuItem, peerID string) // empty ID clears the selection
 	bindServe             func(item *systray.MenuItem)                // nil when serving is unsupported
 
-	infoIPSubmenu    *systray.MenuItem
-	infoPingSubmenu  *systray.MenuItem
-	infoRelaySubmenu *systray.MenuItem
-	infoSeparator    *systray.MenuItem
+	infoIP, infoPing, infoRelay, infoSeparator menuRow
 
 	noneSubmenu  *systray.MenuItem
 	serveSubmenu *systray.MenuItem
-	emptySubmenu *systray.MenuItem
+	emptySubmenu menuRow
 
-	peerItems map[string]*systray.MenuItem
-	visible   map[string]bool
+	peerItems map[string]*menuRow
+	shown     routingState
 }
 
 func (m *routingMenu) refresh(state routingState) {
-	if m.noneSubmenu == nil {
+	first := m.noneSubmenu == nil
+	if first {
 		m.initialBuild()
 	}
 	setChecked(m.noneSubmenu, state.selectedID == "")
@@ -77,70 +75,59 @@ func (m *routingMenu) refresh(state routingState) {
 		setChecked(m.serveSubmenu, state.serving)
 	}
 
-	if len(state.peers) == 0 {
-		m.emptySubmenu.Show()
-	} else {
-		m.emptySubmenu.Hide()
+	if first || !state.sameChoices(m.shown) {
+		m.emptySubmenu.setVisible(len(state.peers) == 0)
+		m.refreshPeers(state.peers, state.selectedID)
 	}
-
-	m.refreshPeers(state.peers, state.selectedID)
-	m.refreshInfoRows(state.info)
+	state = state.withPingThreshold(m.shown)
+	if first || state.selectedID != m.shown.selectedID || state.info != m.shown.info {
+		m.refreshInfoRows(state.selectedID != "", state.info)
+	}
+	m.shown = state
 }
 
 func (m *routingMenu) refreshPeers(peers []routingPeer, selectedID string) {
-	// Sort the first batch by name regardless of connectivity. Later
-	// arrivals append without moving any existing action under the cursor.
-	if len(m.peerItems) == 0 {
-		slices.SortFunc(peers, func(a, b routingPeer) int {
-			return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.PeerID, b.PeerID))
-		})
-	}
-
 	visible := make(map[string]bool, len(peers))
 	for _, p := range peers {
 		id := p.PeerID
 		visible[id] = true
-		item := m.peerItems[id]
-		if item == nil {
-			item = m.root.AddSubMenuItemCheckbox(p.label(), "", false)
-			m.peerItems[id] = item
+		row := m.peerItems[id]
+		if row == nil {
+			title := p.label()
+			item := m.root.AddSubMenuItemCheckbox(title, "", id == selectedID)
+			row = &menuRow{item: item, title: title}
+			m.peerItems[id] = row
 			m.bindPeer(item, id)
 		} else {
-			item.SetTitle(p.label())
+			row.setTitle(p.label())
 		}
-		if p.Enabled {
-			item.Enable()
-		} else {
-			item.Disable()
-		}
-		setChecked(item, id == selectedID)
-		if !m.visible[id] {
-			item.Show()
-		}
+		setEnabled(row.item, p.Enabled)
+		setChecked(row.item, id == selectedID)
+		row.setVisible(true)
 	}
 
 	// Hide keeps the original click binding if permission is granted again.
 	// Remove closes ClickedCh and can race with a pending native click.
-	for id := range m.visible {
-		if !visible[id] {
-			item := m.peerItems[id]
-			item.Disable()
-			item.Hide()
+	for _, p := range m.shown.peers {
+		if !visible[p.PeerID] {
+			row := m.peerItems[p.PeerID]
+			setEnabled(row.item, false)
+			row.setVisible(false)
 		}
 	}
-	m.visible = visible
 }
 
 func (m *routingMenu) initialBuild() {
-	m.peerItems = make(map[string]*systray.MenuItem)
-	m.infoIPSubmenu = m.root.AddSubMenuItem("", "")
-	m.infoIPSubmenu.Disable()
-	m.infoPingSubmenu = m.root.AddSubMenuItem("", "")
-	m.infoPingSubmenu.Disable()
-	m.infoRelaySubmenu = m.root.AddSubMenuItem("", "")
-	m.infoRelaySubmenu.Disable()
-	m.infoSeparator = m.root.AddSubMenuItem("_______________", "")
-	m.infoSeparator.Disable()
+	m.peerItems = make(map[string]*menuRow)
+	infoRow := func(title string) menuRow {
+		item := m.root.AddSubMenuItem(title, "")
+		item.Disable()
+		return menuRow{item: item, title: title}
+	}
+	m.infoIP = infoRow("")
+	m.infoPing = infoRow("")
+	m.infoRelay = infoRow("")
+	m.infoSeparator = infoRow("_______________")
 
 	m.noneSubmenu = m.root.AddSubMenuItemCheckbox(m.noneLabel, "", false)
 	m.bindPeer(m.noneSubmenu, "")
@@ -152,43 +139,58 @@ func (m *routingMenu) initialBuild() {
 	}
 
 	m.root.AddSubMenuItem("_______________", "").Disable()
-	m.emptySubmenu = m.root.AddSubMenuItem(m.emptyLabel, "")
-	m.emptySubmenu.Disable()
+	m.emptySubmenu = infoRow(m.emptyLabel)
 }
 
-func (m *routingMenu) refreshInfoRows(info *routingInfo) {
-	if info == nil {
-		m.infoIPSubmenu.Hide()
-		m.infoPingSubmenu.Hide()
-		m.infoRelaySubmenu.Hide()
-		m.infoSeparator.Hide()
-		return
-	}
-	m.infoIPSubmenu.SetTitle("Public IP: " + cmp.Or(info.publicIP, "unknown"))
-	m.infoIPSubmenu.Show()
-	ping := "Status: disconnected"
-	if info.connected {
-		ping = "Ping: —"
-		if info.ping > 0 {
-			ping = fmt.Sprintf("Ping: %d ms", info.ping.Milliseconds())
+func (m *routingMenu) refreshInfoRows(selected bool, info routingInfo) {
+	if selected {
+		m.infoIP.setTitle("Public IP: " + cmp.Or(info.publicIP, "unknown"))
+		m.infoPing.setTitle(info.pingLabel())
+		if info.connected {
+			relay := "Via relay: no"
+			if info.viaRelay {
+				relay = "Via relay: yes"
+			}
+			m.infoRelay.setTitle(relay)
 		}
 	}
-	m.infoPingSubmenu.SetTitle(ping)
-	m.infoPingSubmenu.Show()
+	m.infoIP.setVisible(selected)
+	m.infoPing.setVisible(selected)
+	m.infoRelay.setVisible(selected && info.connected)
+	m.infoSeparator.setVisible(selected)
+}
+
+func (s routingState) sameChoices(other routingState) bool {
+	return s.selectedID == other.selectedID && slices.Equal(s.peers, other.peers)
+}
+
+// Compare with the last displayed ping so small changes can accumulate.
+// A new peer or route always gets its own reading.
+func (s routingState) withPingThreshold(shown routingState) routingState {
+	now, prev := s.info, shown.info
+	delta := now.ping.Truncate(time.Millisecond) - prev.ping.Truncate(time.Millisecond)
+	if s.selectedID == shown.selectedID && now.connected && prev.connected &&
+		now.viaRelay == prev.viaRelay && now.publicIP == prev.publicIP &&
+		now.ping > 0 && prev.ping > 0 && delta.Abs() < 20*time.Millisecond {
+		s.info.ping = prev.ping
+	}
+	return s
+}
+
+func (info routingInfo) pingLabel() string {
 	if !info.connected {
-		m.infoRelaySubmenu.Hide()
-	} else {
-		relay := "Via relay: no"
-		if info.viaRelay {
-			relay = "Via relay: yes"
-		}
-		m.infoRelaySubmenu.SetTitle(relay)
-		m.infoRelaySubmenu.Show()
+		return "Status: disconnected"
 	}
-	m.infoSeparator.Show()
+	if info.ping <= 0 {
+		return "Ping: —"
+	}
+	return fmt.Sprintf("Ping: %d ms", info.ping.Milliseconds())
 }
 
 func setChecked(m *systray.MenuItem, on bool) {
+	if m.Checked() == on {
+		return
+	}
 	if on {
 		m.Check()
 	} else {

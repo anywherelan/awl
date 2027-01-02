@@ -206,8 +206,8 @@ func ImportConfig(data []byte, directory string) error {
 	return nil
 }
 
-// setDefaults fills in unset fields and wires up the event emitter. A nil bus
-// marks a read-only config, which is left without one; see NewConfigReadOnly.
+// setDefaults fills in unset fields and wires up the event emitters.
+// A nil bus skips event setup, as in NewConfigReadOnly.
 //
 //nolint:gocyclo
 func setDefaults(conf *Config, bus awlevent.Bus, goos string) {
@@ -341,11 +341,15 @@ func setDefaults(conf *Config, bus awlevent.Bus, goos string) {
 
 	// A nil bus marks a read-only config: nobody can subscribe to it
 	if bus != nil {
-		emitter, err := bus.Emitter(new(awlevent.KnownPeerChanged), eventbus.Stateful)
+		var err error
+		conf.knownPeerEmitter, err = bus.Emitter(new(awlevent.KnownPeerChanged), eventbus.Stateful)
 		if err != nil {
 			panic(err)
 		}
-		conf.emitter = emitter
+		conf.routingEmitter, err = bus.Emitter(new(awlevent.RoutingChanged))
+		if err != nil {
+			panic(err)
+		}
 	}
 
 	if u := conf.Update.UpdateServerURL; u == "" || u == "http://example/example.json" {

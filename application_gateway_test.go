@@ -830,8 +830,11 @@ func TestGatewayUnbindsPeerBeforeRestoringDNS(t *testing.T) {
 		}
 	})
 	gateway := service.NewVPNGateway(app.Conf, app.Tunnel, app.vpnDevice, app.P2p, app.NetManager, dns)
+	waitForChange := watchRoutingChanges(t, app)
 	ts.NoError(gateway.EnableClient(exitNode.app.P2p.PeerID()))
+	waitForChange()
 	gateway.DisableClient()
+	waitForChange()
 	ts.True(restored)
 }
 
@@ -852,7 +855,9 @@ func TestGatewayAPIExitNodeMode(t *testing.T) {
 	ts.False(peer1.app.VPNGateway.IsServerActive())
 
 	// Turn it on via API.
+	waitForChange := watchRoutingChanges(t, peer1.app)
 	ts.NoError(peer1.api.SetVPNGatewayServerEnabled(true))
+	waitForChange()
 	peer1.app.Conf.RLock()
 	ts.True(peer1.app.Conf.VPNGateway.ServerEnabled)
 	peer1.app.Conf.RUnlock()

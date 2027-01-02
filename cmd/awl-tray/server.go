@@ -1,7 +1,6 @@
 package main
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"sync"
@@ -10,6 +9,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/anywherelan/awl"
+	"github.com/anywherelan/awl/awlevent"
 	"github.com/anywherelan/awl/config"
 	"github.com/anywherelan/awl/embeds"
 )
@@ -40,7 +40,7 @@ func (s *server) tryCurrent() (*awl.Application, bool) {
 	return s.app, true
 }
 
-//nolint:nilnil // A nil channel disables the connection case in Tray.run while stopped.
+//nolint:nilnil // A nil channel disables the refresh case in Tray.run while stopped.
 func (s *server) replace(ctx context.Context, start bool) (<-chan struct{}, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -60,7 +60,7 @@ func (s *server) replace(ctx context.Context, start bool) (<-chan struct{}, erro
 
 	subCtx, cancel := context.WithCancel(app.Ctx())
 	s.unsubscribe = cancel
-	changed := subscribeToConnections(subCtx, app)
+	changed := subscribeToChanges(subCtx, app)
 	subscribeToNotifications(subCtx, app)
 	s.app = app
 	return changed, nil
@@ -129,22 +129,25 @@ func closeServer(app *awl.Application) {
 
 // Each server has its own channel. Close can synchronously notify libp2p
 // subscribers, so callbacks must never wait for the menu or shutdown.
-func subscribeToConnections(ctx context.Context, app *awl.Application) <-chan struct{} {
+func subscribeToChanges(ctx context.Context, app *awl.Application) <-chan struct{} {
 	changed := make(chan struct{}, 1)
-	conf := app.Conf
-	notify := func(_ network.Network, conn network.Conn) {
-		if ctx.Err() != nil {
-			return
-		}
-		if _, known := conf.GetPeer(conn.RemotePeer().String()); !known {
-			return
-		}
+	notify := func() {
 		select {
 		case changed <- struct{}{}:
 		default:
 		}
 	}
-	app.P2p.SubscribeConnectionEvents(notify, notify)
+	onConnection := func(_ network.Network, conn network.Conn) {
+		if ctx.Err() != nil {
+			return
+		}
+		if _, known := app.Conf.GetPeer(conn.RemotePeer().String()); known {
+			notify()
+		}
+	}
+	app.P2p.SubscribeConnectionEvents(onConnection, onConnection)
+	awlevent.WrapSubscriptionToCallback(ctx, func(any) { notify() }, app.Eventbus,
+		[]any{new(awlevent.KnownPeerChanged), new(awlevent.RoutingChanged)})
 	return changed
 }
 
@@ -165,110 +168,13 @@ func (s *server) webAddress() string {
 	return s.app.Api.Address()
 }
 
-func (s *server) peers() (online, offline []string, ok bool) {
+func (s *server) snapshot() (traySnapshot, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.app == nil {
-		return nil, nil, false
+		return traySnapshot{}, false
 	}
-	conf := s.app.Conf
-	conf.RLock()
-	defer conf.RUnlock()
-	for _, p := range conf.KnownPeers {
-		name := cmp.Or(p.DisplayName(), p.PeerID)
-		if s.app.P2p.IsConnected(p.PeerId()) {
-			online = append(online, name)
-		} else {
-			offline = append(offline, name)
-		}
-	}
-	return online, offline, true
-}
-
-func (s *server) proxyState() (routingState, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.app == nil {
-		return routingState{}, false
-	}
-	proxies := s.app.SOCKS5.ListAvailableProxies()
-	peers := make([]routingPeer, len(proxies))
-	for i, p := range proxies {
-		peers[i] = newRoutingPeer(p.PeerID, p.PeerName, p.Connected)
-	}
-	id := s.app.SOCKS5.GetProxyPeerID()
-	return routingState{peers: peers, selectedID: id, info: readRoutingInfo(s.app, id)}, true
-}
-
-func (s *server) gatewayState() (routingState, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.app == nil {
-		return routingState{}, false
-	}
-	conf := s.app.Conf
-	conf.RLock()
-	gw := conf.VPNGateway
-	conf.RUnlock()
-	selectedID := ""
-	if gw.ClientEnabled {
-		selectedID = gw.GatewayPeerID
-	}
-
-	gateways := s.app.VPNGateway.ListAvailableVPNGateways()
-	peers := make([]routingPeer, len(gateways), len(gateways)+1)
-	selectedListed := false
-	for i, g := range gateways {
-		peers[i] = newRoutingPeer(g.PeerID, g.PeerName, g.Connected)
-		if g.PeerID == selectedID {
-			selectedListed = true
-		}
-	}
-	if selectedID != "" && !selectedListed {
-		peers = append(peers, unavailableGateway(conf, selectedID))
-	}
-	return routingState{
-		peers:      peers,
-		selectedID: selectedID,
-		serving:    gw.ServerEnabled,
-		info:       readRoutingInfo(s.app, selectedID),
-	}, true
-}
-
-// Losing permission does not disable the VPN client. Keep the bound
-// gateway checked and let the user turn it off explicitly via None.
-func unavailableGateway(conf *config.Config, id string) routingPeer {
-	p := routingPeer{PeerID: id, Name: id, Status: "unavailable"}
-	if kp, ok := conf.GetPeer(id); ok {
-		p.Name = cmp.Or(kp.DisplayName(), id)
-		if !kp.AllowedUsingAsExitNode {
-			p.Status = "access revoked"
-		} else if !kp.RemoteVPNGatewayServerEnabled {
-			p.Status = "gateway disabled"
-		}
-	}
-	return p
-}
-
-func readRoutingInfo(app *awl.Application, selectedPeerID string) *routingInfo {
-	if selectedPeerID == "" {
-		return nil
-	}
-	pid, err := peer.Decode(selectedPeerID)
-	if err != nil {
-		return nil
-	}
-
-	p2p := app.P2p
-	info := &routingInfo{
-		publicIP:  p2p.PeerPublicIP(pid),
-		connected: p2p.IsConnected(pid),
-	}
-	if info.connected {
-		info.ping = p2p.GetPeerLatency(pid)
-		info.viaRelay = !p2p.HasDirectConnection(pid)
-	}
-	return info
+	return buildTraySnapshot(s.app.Conf, s.app.P2p), true
 }
 
 func (s *server) selectProxy(id string) error {

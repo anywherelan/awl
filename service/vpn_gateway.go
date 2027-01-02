@@ -194,15 +194,19 @@ func (g *VPNGateway) checkGatewayAllowed(gatewayPeerID peer.ID) error {
 // bindClient is EnableClient without the permission check.
 func (g *VPNGateway) bindClient(gatewayPeerID peer.ID) error {
 	g.mu.Lock()
-	defer g.mu.Unlock()
-
 	if g.tunnel == nil {
+		g.mu.Unlock()
 		return fmt.Errorf("VPN interface is disabled, cannot enable gateway")
 	}
 	prevPeerID := g.clientGatewayPeerID()
 	if err := g.tunnel.SetVPNGatewayPeer(gatewayPeerID); err != nil {
+		g.mu.Unlock()
 		return err
 	}
+	// The binding is already visible. Notify after unlocking, even if
+	// applying the routes fails and we clear the binding again.
+	defer g.conf.NotifyRoutingChanged()
+	defer g.mu.Unlock()
 	if err := g.applyClient(prevPeerID != gatewayPeerID.String()); err != nil {
 		g.tunnel.ClearVPNGatewayPeer()
 		if prevPeerID != "" {
@@ -255,6 +259,7 @@ func (g *VPNGateway) DisableClient() {
 		g.conf.Save()
 		g.conf.Unlock()
 	}
+	g.conf.NotifyRoutingChanged()
 
 	if prevPeerID == "" {
 		g.logger.Infof("VPN gateway client mode disabled, it was not enabled")
@@ -276,26 +281,20 @@ func (g *VPNGateway) SetServerEnabled(enabled bool) error {
 		if err := g.applyServer(); err != nil {
 			return err
 		}
-		if g.tunnel != nil {
-			g.tunnel.SetVPNGatewayServerEnabled(true)
-		} else {
-			g.conf.Lock()
-			g.conf.VPNGateway.ServerEnabled = true
-			g.conf.Save()
-			g.conf.Unlock()
-		}
-		return nil
 	}
 
 	if g.tunnel != nil {
-		g.tunnel.SetVPNGatewayServerEnabled(false)
+		g.tunnel.SetVPNGatewayServerEnabled(enabled)
 	} else {
 		g.conf.Lock()
-		g.conf.VPNGateway.ServerEnabled = false
+		g.conf.VPNGateway.ServerEnabled = enabled
 		g.conf.Save()
 		g.conf.Unlock()
 	}
-	g.teardownServer()
+	if !enabled {
+		g.teardownServer()
+	}
+	g.conf.NotifyRoutingChanged()
 	return nil
 }
 

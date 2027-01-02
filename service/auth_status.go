@@ -458,13 +458,14 @@ func (s *AuthStatus) updatePeerIPv6Unlocked(peer *config.KnownPeer, announced st
 // or that we no longer keep.
 func (s *AuthStatus) clearSelectedExitNode(peerID string) {
 	s.conf.Lock()
-	defer s.conf.Unlock()
-
 	if s.conf.SOCKS5.UsingPeerID != peerID {
+		s.conf.Unlock()
 		return
 	}
 	s.conf.SOCKS5.UsingPeerID = ""
 	s.conf.Save()
+	s.conf.Unlock()
+	s.conf.NotifyRoutingChanged()
 }
 
 func (s *AuthStatus) AuthStreamHandler(stream network.Stream) {
